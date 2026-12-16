@@ -4,8 +4,8 @@
 #define DELAY_TIME 3
 
 //running setting:
-#define RUN_TIME_1 5000
-#define RUN_TIME_2 5000
+#define RUN_TIME_1 1100
+#define RUN_TIME_2 1200
 //runtime in ms
 #define STARTP -0.15
 #define ENDP -3.0
@@ -79,10 +79,6 @@ void loop() {
   }
   if (sensorSwitch == LOW && inLock == true) { offTimer = millis(); }     //lock release timer reset
   if (inLock == true && (millis() - offTimer > 400)) { inLock = false; }  //lock release
-  
-  delay(5000);
-  runtime=RUN_TIME_1;
-  runCyc();
 }
 void runCyc() {
   delay(10);
