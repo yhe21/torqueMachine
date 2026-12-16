@@ -1,0 +1,48 @@
+#pragma once
+
+#include <stdint.h>
+
+namespace cfg {
+constexpr uint8_t canCs = 9, motor = 0x01, host = 0x00;
+constexpr uint8_t clamp = 3, permit = 4, part = 5, highRange = 6;
+
+// Common timing for both ranges. Edit in milliseconds and rebuild.
+constexpr uint16_t holdMs = 300;          // Starts when the working limit is confirmed
+constexpr uint16_t preTimeoutMs = 1500;   // Includes the seating confirmation
+constexpr uint16_t rampMs = 150;
+
+struct Profile {
+  float workA;       // Positive magnitude of the position-mode current limit.
+  uint16_t holdMs;   // Elapsed time with the selected current limit.
+};
+constexpr Profile low  = {4.0f, holdMs};
+constexpr Profile high = {6.3f, holdMs};
+
+constexpr float startRad = -0.15f, endRad = -3.0f;
+constexpr float endMarginRad = 0.08f;     // Travel limit cannot qualify as seating.
+constexpr float endToleranceRad = 0.01f;  // Accept a settled position near the target.
+constexpr float preA = 1.5f, preSpeed = 4.0f;   // A, rad/s
+constexpr float finishSpeed = 1.0f;             // rad/s while raising the limit
+constexpr float stillSpeed = 0.18f;             // rad/s
+constexpr float seatFraction = 0.80f;
+constexpr uint16_t ignoreStartMs = 100, seatMs = 100;
+constexpr uint16_t sampleMs = 10, maxSampleGapMs = 40, replyMs = 8;
+
+constexpr float homeA = 1.0f, homeSpeed = 1.0f, homeTravelRad = 6.2f;
+constexpr uint16_t homeStillMs = 500, homeTimeoutMs = 8500;
+constexpr float returnA = 4.0f, returnSpeed = 5.0f;
+constexpr uint16_t returnTimeoutMs = 2000, clampMs = 150;
+constexpr uint16_t stopSettleMs = 100;
+constexpr uint16_t triggerMs = 250, rearmMs = 400;
+
+static_assert(endRad + endMarginRad < startRad && startRad <= 0, "Check travel direction");
+static_assert(endToleranceRad > 0 && endToleranceRad < endMarginRad &&
+              preTimeoutMs > ignoreStartMs + seatMs, "Check end position and pre-timeout");
+static_assert(preA > 0 && preA < low.workA && low.workA <= high.workA &&
+              high.workA <= 6.3f, "Keep the original maximum working current");
+static_assert(low.holdMs && high.holdMs && rampMs >= sampleMs && sampleMs > 0,
+              "Check ramp and hold timing");
+static_assert(seatFraction > 0 && seatFraction <= 1 &&
+              stillSpeed < finishSpeed && finishSpeed <= preSpeed,
+              "Check thresholds");
+}
