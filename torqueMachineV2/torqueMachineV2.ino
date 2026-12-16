@@ -15,8 +15,8 @@ struct Report {
 };
 Report report;
 
-bool homed = false, armed = false;
-uint32_t inputSince, lastStopAttempt;
+bool inLock = false;
+uint32_t switchTimer = 0, offTimer = 0, lastStopAttempt = 0;
 struct Sampler;  // Used by Arduino's generated function prototypes.
 
 // All elapsed times use unsigned subtraction, including across millis() rollover.
@@ -64,66 +64,40 @@ struct Stable {
 
 bool calibrate() {
   phase = F("HOME");
-  motor.expectPart = false;
-  if (!motor.stop() || !motor.sample(sample)) return false;
-  const float here = sample.pos;
-  const float target = here + cfg::homeTravelRad;
-  if (fabsf(target) > 12.5f) return motor.fail(F("HOME_RANGE"));
-  if (!motor.startPosition(here, cfg::homeSpeed, cfg::homeA) ||
-      !motor.setTarget(target)) return false;
-
-  const uint32_t start = millis();
-  Sampler poll;
-  Stable atStop;
-  while (poll.next()) {
-    if (elapsed(start) >= cfg::homeTimeoutMs) return motor.fail(F("HOME_TIMEOUT"));
-    // The end of the search move itself is not a mechanical datum.
-    if (sample.pos >= target - cfg::endMarginRad || sample.pos < here - 0.1f)
-      return motor.fail(F("HOME_TRAVEL"));
-    if (fabsf(sample.iq) > cfg::homeA + 0.5f) return motor.fail(F("HOME_CURRENT"));
-    if (atStop.check(sample.iq >= 0.7f * cfg::homeA &&
-                     fabsf(sample.vel) <= cfg::stillSpeed, cfg::homeStillMs)) {
-      if (!motor.stop() || !watchFor(20) || !motor.zero() ||
-          !watchFor(20) || !motor.position(sample.pos)) return false;
-      return fabsf(sample.pos) <= 0.05f || motor.fail(F("ZERO_VERIFY"));
-    }
+  // Match init_calib() in the original sketch: no D4/D5 or Iq qualification.
+  if (!motor.beginHome(sample.pos) ||
+      !motor.startPosition(sample.pos + cfg::homeTravelRad, cfg::homeSpeed, cfg::homeA))
+    return false;
+  delay(cfg::homeStartMs);
+  if (!motor.velocity(sample.vel)) return false;
+  uint32_t stillSince = millis();
+  while (elapsed(stillSince) < cfg::homeStillMs) {
+    if (!motor.velocity(sample.vel)) return false;
+    if (fabsf(sample.vel) > cfg::homeStillSpeed) stillSince = millis();
   }
-  return false;
+  return motor.endHome();
 }
 
-bool moveToStart() {
+bool moveToStart(float amps) {
   phase = F("START");
-  motor.expectPart = true;
-  if (!motor.stop() || !motor.sample(sample)) return false;
-  if (sample.pos < cfg::endRad - 0.1f || sample.pos > 0.15f)
-    return motor.fail(F("START_RANGE"));
-  if (!motor.startPosition(sample.pos, cfg::returnSpeed, cfg::returnA) ||
-      !motor.setTarget(cfg::startRad)) return false;
+  motor.requirePart = true;
+  if (!watchFor(10) || !motor.startPosition(cfg::startRad, cfg::startSpeed, amps))
+    return false;
   const uint32_t start = millis();
-  Sampler poll;
-  Stable settled;
-  while (poll.next()) {
-    if (elapsed(start) >= cfg::returnTimeoutMs) return motor.fail(F("START_TIMEOUT"));
-    if (settled.check(fabsf(sample.pos - cfg::startRad) < 0.05f &&
-                      fabsf(sample.vel) <= cfg::stillSpeed, 60)) return true;
+  while (elapsed(start) < cfg::startTimeoutMs) {
+    if (!motor.position(sample.pos)) return false;
+    if (fabsf(sample.pos - cfg::startRad) <= 0.05f) return true;
+    if (!watchFor(10)) return false;
   }
-  return false;
+  return motor.fail(F("START_TIMEOUT"));
 }
 
 bool closeClamp() {
   phase = F("CLAMP");
   if (!motor.setCurrent(cfg::preA) || !motor.setSpeed(cfg::preSpeed) ||
-      !motor.sample(sample)) return false;
-  if (fabsf(sample.pos - cfg::startRad) > 0.05f || fabsf(sample.vel) > cfg::stillSpeed)
-    return motor.fail(F("START_MOVED"));
+      !motor.permitted()) return false;
   digitalWrite(cfg::clamp, HIGH);
-  const uint32_t start = millis();
-  Sampler poll;
-  while (elapsed(start) < cfg::clampMs) {
-    if (!poll.next()) return false;
-    if (fabsf(sample.pos - cfg::startRad) > 0.05f) return motor.fail(F("CLAMP_MOVED"));
-  }
-  return true;
+  return watchFor(cfg::clampMs);
 }
 
 bool checkMotion(float limitA) {
@@ -215,12 +189,20 @@ bool finishTighten(const cfg::Profile &profile) {
 bool cycle(const cfg::Profile &profile) {
   report = Report{};
   report.workA = profile.workA;
-  if (!moveToStart() || !closeClamp() || !preTighten()) return false;
+  if (!moveToStart(profile.workA) || !closeClamp() || !preTighten()) return false;
   if (!report.endedBy && !finishTighten(profile)) return false;
   phase = F("STOP");
   // Stop at the travel or time limit. Only the unpowered settling delay remains.
   if (!motor.stop() || !watchFor(cfg::stopSettleMs)) return false;
   digitalWrite(cfg::clamp, LOW);
+  motor.requirePart = false;
+  delay(cfg::clampMs);
+  // The original machine returns from the end of travel only after unclamping.
+  if (fabsf(sample.pos - cfg::endRad) < 0.1f && digitalRead(cfg::permit) == LOW) {
+    phase = F("RETURN");
+    if (!motor.startPosition(cfg::startRad, cfg::returnSpeed, cfg::returnA) ||
+        !watchFor(cfg::returnMs) || !motor.stop()) return false;
+  }
   return true;
 }
 
@@ -256,10 +238,9 @@ void setup() {
   pinMode(cfg::permit, INPUT_PULLUP);
   pinMode(cfg::highRange, INPUT_PULLUP);
   Serial.begin(115200);
-  phase = F("BOOT");
-  if (!motor.begin() || !motor.stop()) { latchFault(); return; }
-  Serial.println(F("V2 WAIT: permit LOW, part HIGH for homing"));
-  inputSince = millis();
+  // The original machine homes automatically on power-up, before loop().
+  if (!calibrate()) { latchFault(); return; }
+  Serial.println(F("READY"));
 }
 
 void loop() {
@@ -273,34 +254,24 @@ void loop() {
     return;
   }
   const bool part = digitalRead(cfg::part) == LOW;
-  if (digitalRead(cfg::permit) != LOW) {
-    armed = false;
-    inputSince = millis();
-    return;
-  }
-  if (!armed) {
-    if (part) { inputSince = millis(); return; }
-    if (elapsed(inputSince) < cfg::rearmMs) return;
-    if (!homed) {
-      if (!calibrate()) { latchFault(); return; }
-      homed = true;
+  const bool permit = digitalRead(cfg::permit) == LOW;
+  if (permit && part) {
+    if (!inLock && elapsed(switchTimer) > cfg::triggerMs) {
+      const cfg::Profile &profile = digitalRead(cfg::highRange) == LOW ? cfg::high : cfg::low;
+      if (!cycle(profile)) { latchFault(); return; }
+      inLock = true;
+      offTimer = millis();
+      if (report.endedBy) {
+        Serial.print(F("CYCLE_END "));
+        Serial.print(report.endedBy);
+      } else {
+        Serial.print(F("CYCLE_DONE"));
+      }
+      printReport();
     }
-    armed = true;
-    inputSince = millis();
-    Serial.println(F("READY"));
-    return;
-  }
-  if (!part) { inputSince = millis(); return; }
-  if (elapsed(inputSince) < cfg::triggerMs) return;
-  armed = false;
-  const cfg::Profile &profile = digitalRead(cfg::highRange) == LOW ? cfg::high : cfg::low;
-  if (!cycle(profile)) { latchFault(); return; }
-  if (report.endedBy) {
-    Serial.print(F("CYCLE_END "));
-    Serial.print(report.endedBy);
   } else {
-    Serial.print(F("CYCLE_DONE"));
+    switchTimer = millis();
   }
-  printReport();
-  inputSince = millis();
+  if (inLock && part) offTimer = millis();
+  if (inLock && elapsed(offTimer) > cfg::rearmMs) inLock = false;
 }

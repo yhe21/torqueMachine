@@ -29,9 +29,11 @@ constexpr uint16_t ignoreStartMs = 100, seatMs = 100;
 constexpr uint16_t sampleMs = 10, maxSampleGapMs = 40, replyMs = 8;
 
 constexpr float homeA = 1.0f, homeSpeed = 1.0f, homeTravelRad = 6.2f;
-constexpr uint16_t homeStillMs = 500, homeTimeoutMs = 8500;
+constexpr float homeStillSpeed = 0.2f;
+constexpr uint16_t homeStartMs = 100, homeStillMs = 500;
+constexpr float startSpeed = 7.0f;
 constexpr float returnA = 4.0f, returnSpeed = 5.0f;
-constexpr uint16_t returnTimeoutMs = 2000, clampMs = 150;
+constexpr uint16_t startTimeoutMs = 2000, returnMs = 600, clampMs = 150;
 constexpr uint16_t stopSettleMs = 100;
 constexpr uint16_t triggerMs = 250, rearmMs = 400;
 

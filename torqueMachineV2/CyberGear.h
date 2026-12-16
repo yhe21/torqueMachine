@@ -14,12 +14,22 @@ class CyberGear {
  public:
   const __FlashStringHelper *error = nullptr;
   uint16_t lastIndex = 0;
-  bool expectPart = false;
+  bool requirePart = true;
   bool stopConfirmed = false;
 
-  bool begin() {
-    ready = bus.begin(CAN_1000KBPS) == CAN_OK;
-    return ready || fail(F("CAN_INIT"));
+  // Only setup() calls this. No motion or STOP handshake while waiting for CAN.
+  bool beginHome(float &positionRad) {
+    homing = true;
+    for (;;) {
+      ready = bus.begin(CAN_1000KBPS) == CAN_OK;
+      if (ready) {
+        delay(6);  // Allow the two initial receive slots used by the old sketch.
+        if (position(positionRad)) return true;
+        if (error) return false;  // A reported drive fault is not a late power-up.
+      }
+      Serial.println(F("CAN init or position unavailable, retry..."));
+      delay(100);
+    }
   }
 
   bool fail(const __FlashStringHelper *reason) {
@@ -29,8 +39,9 @@ class CyberGear {
 
   bool permitted() {
     if (error) return false;
+    if (homing) return true;  // Original power-on homing precedes the switch logic.
     if (digitalRead(cfg::permit) != LOW) return fail(F("PERMIT_LOST"));
-    if ((digitalRead(cfg::part) == LOW) != expectPart) return fail(F("PART_CHANGED"));
+    if (requirePart && digitalRead(cfg::part) != LOW) return fail(F("PART_CHANGED"));
     return true;
   }
 
@@ -50,12 +61,17 @@ class CyberGear {
     return fail(F("STOP_UNCONFIRMED"));
   }
 
-  bool zero() {
-    uint8_t data[8] = {1};
-    return exchange(Zero, data);
+  bool endHome() {
+    uint8_t data[8] = {};
+    if (!legacyCommand(Stop, data)) return false;
+    data[0] = 1;
+    if (!legacyCommand(Zero, data)) return false;
+    homing = false;
+    return true;
   }
 
   bool position(float &pos) { return readFloat(MechPos, pos); }
+  bool velocity(float &vel) { return readFloat(MechVel, vel); }
 
   bool sample(Sample &s) {
     if (!position(s.pos) || !readFloat(MechVel, s.vel) || !readFloat(Iqf, s.iq))
@@ -64,22 +80,20 @@ class CyberGear {
     return permitted();
   }
 
-  bool startPosition(float here, float speed, float amps) {
-    // Preload a stationary reference and limits while disabled. Check that
-    // enabling did not restore the driver's defaults before allowing travel.
+  // Same setup sequence as torqueMachine.ino. In particular, write the speed
+  // and position only AFTER enabling. No disabled-state LocRef readback.
+  bool startPosition(float target, float speed, float amps) {
+    if (!isfinite(target) || !(speed > 0 && speed <= 7.0f) ||
+        !(amps > 0 && amps <= 6.3f)) return fail(F("MOVE_RANGE"));
+    uint8_t readLimit[8] = {uint8_t(LimitCur & 255), uint8_t(LimitCur >> 8)};
     uint8_t mode[8] = {uint8_t(RunMode & 255), uint8_t(RunMode >> 8), 0, 0, 1};
-    if (!exchange(Write, mode) || !read(RunMode, mode)) return false;
-    if (mode[4] != 1) return fail(F("POSITION_MODE"));
-    if (!setCurrent(amps) || !setSpeed(speed) || !setTarget(here)) return false;
     uint8_t data[8] = {};
+    if (!legacyFloat(LimitCur, amps) || !legacyCommand(Read, readLimit) ||
+        !legacyCommand(Write, mode)) return false;
     stopConfirmed = false;
-    if (!exchange(Enable, data)) return false;
-    if (!verify(LimitCur, amps) || !verify(LimitSpd, speed) || !verify(LocRef, here))
-      return false;
-    // A fresh status after enable must show Motor mode.
-    if (!setCurrent(amps)) return false;
-    if (status != 2) return fail(F("NOT_RUNNING"));
-    running = true;
+    if (!legacyCommand(Enable, data) || !legacyFloat(LimitSpd, speed) ||
+        !legacyFloat(LocRef, target)) return false;
+    running = !homing;
     return true;
   }
 
@@ -106,11 +120,34 @@ class CyberGear {
                           MechVel = 0x701B };
   mcp2515_can bus{cfg::canCs};
   bool ready = false;
+  bool homing = false;
   bool running = false;
   uint8_t status = 0;
 
   static uint16_t indexOf(const uint8_t *p) {
     return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+  }
+
+  static uint32_t commandId(Command cmd) {
+    return (uint32_t(cmd) << 24) | (uint32_t(cfg::host) << 8) | cfg::motor;
+  }
+
+  // Legacy writes were spaced by 3 ms. Consume a reply if present, but do
+  // not gate the next command on a mode/status echo. Keep explicit faults.
+  bool legacyCommand(Command cmd, const uint8_t *data) {
+    if (!permitted()) return false;
+    lastIndex = (cmd == Read || cmd == Write) ? indexOf(data) : 0;
+    if (bus.sendMsgBuf(commandId(cmd), 1, 0, 8, data) != CAN_OK) return fail(F("CAN_TX"));
+    delay(3);
+    uint8_t rx[8];
+    if (bus.checkReceive() == CAN_MSGAVAIL) receive(rx);
+    return !error;
+  }
+
+  bool legacyFloat(uint16_t index, float value) {
+    uint8_t data[8] = {uint8_t(index & 255), uint8_t(index >> 8)};
+    memcpy(data + 4, &value, 4);
+    return legacyCommand(Write, data);
   }
 
   // Return 0 for unrelated traffic. Even queued frames must be checked for faults.
@@ -141,6 +178,7 @@ class CyberGear {
   bool exchange(Command cmd, uint8_t *data) {
     const bool stopping = cmd == Stop;
     const uint16_t index = (cmd == Read || cmd == Write) ? indexOf(data) : 0;
+    const bool probing = homing && cmd == Read && index == MechPos;
     if (!stopping) lastIndex = index;
     uint8_t rx[8];
     // Discard pre-existing responses, never matching them to a new request.
@@ -149,12 +187,12 @@ class CyberGear {
     if (!stopping) {
       if (!permitted()) return false;
       if (bus.checkError() != CAN_OK || bus.checkReceive() == CAN_MSGAVAIL)
-        return fail(F("CAN_BUS"));
+        return probing ? false : fail(F("CAN_BUS"));
     }
-    const unsigned long id = (uint32_t(cmd) << 24) | (uint32_t(cfg::host) << 8) | cfg::motor;
     const uint32_t sent = millis();
-    if (bus.sendMsgBuf(id, 1, 0, 8, data) != CAN_OK)
-      return stopping ? false : fail(F("CAN_TX"));
+    if (bus.sendMsgBuf(commandId(cmd), 1, 0, 8, data) != CAN_OK)
+      return (stopping || probing) ? false : fail(F("CAN_TX"));
+    if (homing && cmd == Read) delay(3);
     while (uint32_t(millis() - sent) < cfg::replyMs) {
       if (!stopping && !permitted()) return false;
       if (bus.checkReceive() != CAN_MSGAVAIL) {
@@ -170,7 +208,7 @@ class CyberGear {
       }
       if (type == Feedback) return true;
     }
-    return stopping ? false : fail(F("CAN_TIMEOUT"));
+    return (stopping || probing) ? false : fail(F("CAN_TIMEOUT"));
   }
 
   bool read(uint16_t index, uint8_t *data) {

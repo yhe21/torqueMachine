@@ -3,7 +3,7 @@
 enum { CAN_OK = 0, CAN_MSGAVAIL = 3, CAN_1000KBPS = 1000 };
 struct mcp2515_can {
   explicit mcp2515_can(uint8_t) {}
-  int begin(int speed) { return speed == CAN_1000KBPS ? CAN_OK : 1; }
+  int begin(int speed);
   int checkError() { return CAN_OK; }
   int checkReceive();
   int readMsgBufID(unsigned long *id, uint8_t *len, uint8_t *data);
