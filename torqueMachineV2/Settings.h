@@ -8,7 +8,8 @@ constexpr uint8_t clamp = 3, permit = 4, part = 5, highRange = 6;
 
 // Common timing for both ranges. Edit in milliseconds and rebuild.
 constexpr uint16_t holdMs = 300;          // Starts when the working limit is confirmed
-constexpr uint16_t preTimeoutMs = 1500;   // Includes the seating confirmation
+constexpr uint16_t preTimeoutMs = 1500;   // Normal pre-tightening deadline
+constexpr uint16_t seatGraceMs = 100;     // At most one extra window for late contact
 constexpr uint16_t rampMs = 150;
 
 struct Profile {
@@ -22,11 +23,19 @@ constexpr float startRad = -0.15f, endRad = -3.0f;
 constexpr float endMarginRad = 0.08f;     // Travel limit cannot qualify as seating.
 constexpr float endToleranceRad = 0.01f;  // Accept a settled position near the target.
 constexpr float preA = 1.5f, preSpeed = 4.0f;   // A, rad/s
+// Independent consecutive samples for small current and pre-speed excursions.
+constexpr uint8_t limitConfirmSamples = 3;
+constexpr float minImmediateTripA = 3.0f, immediateMarginA = 0.50f;
+constexpr float preSpeedMargin = 0.5f, immediateSpeedMargin = 1.0f;
 constexpr float finishSpeed = 1.0f;             // rad/s while raising the limit
 constexpr float stillSpeed = 0.18f;             // rad/s
 constexpr float seatFraction = 0.80f;
 constexpr uint16_t ignoreStartMs = 100, seatMs = 100;
 constexpr uint16_t sampleMs = 10, maxSampleGapMs = 40, replyMs = 8;
+// Count both ends of the 100 ms window (11 samples spaced 10 ms apart).
+constexpr uint8_t seatWindowSamples = 1 + (seatMs + sampleMs - 1) / sampleMs;
+constexpr uint8_t seatRequired = 8;
+constexpr float seatToleranceRad = 0.02f;
 
 constexpr float homeA = 1.0f, homeSpeed = 1.0f, homeTravelRad = 6.2f;
 constexpr float homeStillSpeed = 0.2f;
@@ -36,12 +45,19 @@ constexpr float returnA = 4.0f, returnSpeed = 5.0f;
 constexpr uint16_t startTimeoutMs = 2000, returnMs = 600, clampMs = 150;
 constexpr uint16_t stopSettleMs = 100;
 constexpr uint16_t triggerMs = 250, rearmMs = 400;
+constexpr uint16_t recoveryPollMs = 250;
 
 static_assert(endRad + endMarginRad < startRad && startRad <= 0, "Check travel direction");
 static_assert(endToleranceRad > 0 && endToleranceRad < endMarginRad &&
               preTimeoutMs > ignoreStartMs + seatMs, "Check end position and pre-timeout");
+static_assert(seatWindowSamples >= 4 && seatWindowSamples <= 32 &&
+              seatRequired > seatWindowSamples / 2 && seatRequired <= seatWindowSamples &&
+              seatToleranceRad > 0 && seatGraceMs <= seatMs, "Check seating window");
 static_assert(preA > 0 && preA < low.workA && low.workA <= high.workA &&
               high.workA <= 6.3f, "Keep the original maximum working current");
+static_assert(limitConfirmSamples > 0 && immediateMarginA > 0 &&
+              immediateSpeedMargin > preSpeedMargin && preSpeedMargin > 0 &&
+              recoveryPollMs > 0, "Check fault protection");
 static_assert(low.holdMs && high.holdMs && rampMs >= sampleMs && sampleMs > 0,
               "Check ramp and hold timing");
 static_assert(seatFraction > 0 && seatFraction <= 1 &&

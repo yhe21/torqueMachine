@@ -17,9 +17,12 @@ class CyberGear {
   bool requirePart = true;
   bool stopConfirmed = false;
 
-  // Only setup() calls this. No motion or STOP handshake while waiting for CAN.
-  bool beginHome(float &positionRad) {
+  // Only a cold boot bypasses the input switches. After an interrupted home,
+  // retry only on a new part trigger, with the normal interlocks active.
+  bool beginHome(float &positionRad, bool powerOn) {
     homing = true;
+    requirePart = !powerOn;
+    if (!powerOn) return position(positionRad);
     for (;;) {
       ready = bus.begin(CAN_1000KBPS) == CAN_OK;
       if (ready) {
@@ -39,7 +42,7 @@ class CyberGear {
 
   bool permitted() {
     if (error) return false;
-    if (homing) return true;  // Original power-on homing precedes the switch logic.
+    if (homing && !requirePart) return true;
     if (digitalRead(cfg::permit) != LOW) return fail(F("PERMIT_LOST"));
     if (requirePart && digitalRead(cfg::part) != LOW) return fail(F("PART_CHANGED"));
     return true;
@@ -59,6 +62,33 @@ class CyberGear {
       delay(1);
     }
     return fail(F("STOP_UNCONFIRMED"));
+  }
+
+  // Reinitialize a failed CAN controller even if the part is still present.
+  // Never send an enable or a hardware clear-fault command during recovery.
+  bool retryStop() {
+    if (!ready || bus.checkError() != CAN_OK) {
+      ready = bus.begin(CAN_1000KBPS) == CAN_OK;
+      if (!ready) return false;
+    }
+    return stop();
+  }
+
+  // Preserve the original failure until fresh, fault-free feedback proves idle.
+  bool recoverIdle() {
+    homing = false;
+    requirePart = false;
+    const __FlashStringHelper *original = error;
+    error = nullptr;
+    Sample idle;
+    if (retryStop() && sample(idle) && fabsf(idle.vel) <= cfg::stillSpeed &&
+        fabsf(idle.iq) <= cfg::preA && digitalRead(cfg::part) == HIGH &&
+        digitalRead(cfg::permit) == LOW) {
+      requirePart = true;
+      return true;
+    }
+    error = original;
+    return false;
   }
 
   bool endHome() {
@@ -178,7 +208,7 @@ class CyberGear {
   bool exchange(Command cmd, uint8_t *data) {
     const bool stopping = cmd == Stop;
     const uint16_t index = (cmd == Read || cmd == Write) ? indexOf(data) : 0;
-    const bool probing = homing && cmd == Read && index == MechPos;
+    const bool probing = homing && !requirePart && cmd == Read && index == MechPos;
     if (!stopping) lastIndex = index;
     uint8_t rx[8];
     // Discard pre-existing responses, never matching them to a new request.

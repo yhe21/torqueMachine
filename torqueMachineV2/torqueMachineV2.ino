@@ -11,11 +11,14 @@ const __FlashStringHelper *phase;
 struct Report {
   float workA, seatRad, peakA, holdMinA, holdMaxA;
   uint32_t preMs, rampMs, holdMs;
+  uint16_t eligibleSamples, loadedSamples, slowSamples;
+  uint8_t seatBest;
+  bool extended;
   const __FlashStringHelper *endedBy;  // A non-latching end before the timed hold completes.
 };
 Report report;
 
-bool inLock = false;
+bool inLock = false, homeComplete = false;
 uint32_t switchTimer = 0, offTimer = 0, lastStopAttempt = 0;
 struct Sampler;  // Used by Arduino's generated function prototypes.
 
@@ -34,6 +37,7 @@ bool watchFor(uint16_t ms) {
 // A deadline or a stale sample never counts as evidence of contact.
 struct Sampler {
   uint32_t started = millis(), received = started;
+  uint8_t highCurrent = 0, highSpeed = 0;
   bool next(uint16_t remainingMs = cfg::sampleMs) {
     // Count CAN time in each period and shorten the final interval at a deadline.
     const uint16_t period = remainingMs < cfg::sampleMs ? remainingMs : cfg::sampleMs;
@@ -45,37 +49,98 @@ struct Sampler {
     received = millis();
     return true;
   }
-};
 
-struct Stable {
-  bool active = false;
-  uint32_t since = 0;
-  float origin = 0;
-  bool check(bool condition, uint16_t duration) {
-    if (!condition) { active = false; return false; }
-    if (!active || fabsf(sample.pos - origin) > 0.02f) {
-      active = true;
-      since = millis();
-      origin = sample.pos;
+  // Called once per fresh sample. Each valid in-range reading clears only
+  // its own counter. The counters expire with this tightening operation.
+  bool checkMotion(float limitA, bool pre = false) {
+    const float amps = fabsf(sample.iq);
+    if (amps > report.peakA) report.peakA = amps;
+    if (sample.pos > cfg::startRad + 0.07f) return motor.fail(F("REVERSE"));
+
+    const float threshold = limitA * 1.10f + 0.25f;
+    const float immediate = fmaxf(cfg::minImmediateTripA, threshold + cfg::immediateMarginA);
+    if (amps > threshold) {
+      if (amps >= immediate || ++highCurrent >= cfg::limitConfirmSamples)
+        return motor.fail(F("CURRENT_HIGH"));
+    } else {
+      highCurrent = 0;
     }
-    return elapsed(since) >= duration;
+
+    const float speed = fabsf(sample.vel);
+    if (pre && speed > cfg::preSpeed + cfg::preSpeedMargin) {
+      if (speed >= cfg::preSpeed + cfg::immediateSpeedMargin ||
+          ++highSpeed >= cfg::limitConfirmSamples) return motor.fail(F("PRE_SPEED"));
+    } else {
+      highSpeed = 0;
+    }
+    return true;
   }
 };
 
-bool calibrate() {
+struct SeatWindow {
+  struct Reading {
+    float pos;
+    bool loadedAndSlow;
+  } readings[cfg::seatWindowSamples];
+  uint8_t next = 0, count = 0, misses = 0, recent = 0;
+  uint32_t since = 0;
+
+  bool update(bool currentInRange) {
+    recent = 0;
+    if (report.preMs < cfg::ignoreStartMs || sample.pos <= cfg::endRad + cfg::endMarginRad) {
+      count = misses = 0;
+      return false;
+    }
+    // Both conditions must hold on the same fresh reading. Opposite-sign
+    // braking current and an unconfirmed overcurrent do not qualify.
+    const bool loaded = currentInRange && -sample.iq >= cfg::preA * cfg::seatFraction;
+    const bool slow = fabsf(sample.vel) <= cfg::stillSpeed;
+    ++report.eligibleSamples;
+    if (loaded) ++report.loadedSamples;
+    if (slow) ++report.slowSamples;
+    const bool hit = loaded && slow;
+    if (!hit && !count) return false;
+    if (hit) misses = 0;
+    else if (++misses > cfg::seatWindowSamples - cfg::seatRequired) {
+      count = misses = 0;
+      return false;
+    }
+    if (!count) since = report.preMs;
+    readings[next] = {sample.pos, hit};
+    next = (next + 1) % cfg::seatWindowSamples;
+    if (count < cfg::seatWindowSamples) ++count;
+
+    // Re-evaluate past readings against the present angle. An isolated
+    // position jump cannot wipe out the other samples or trigger a ramp.
+    uint8_t hits = 0;
+    uint8_t index = next;
+    for (uint8_t age = 0; age < count; ++age) {
+      index = index ? index - 1 : cfg::seatWindowSamples - 1;
+      const Reading &r = readings[index];
+      if (!r.loadedAndSlow) continue;
+      if (age < 4) ++recent;
+      if (fabsf(r.pos - sample.pos) <= cfg::seatToleranceRad) ++hits;
+    }
+    if (hits > report.seatBest) report.seatBest = hits;
+    return hit && count == cfg::seatWindowSamples && hits >= cfg::seatRequired &&
+           report.preMs - since >= cfg::seatMs;
+  }
+};
+
+bool calibrate(bool powerOn) {
   phase = F("HOME");
-  // Match init_calib() in the original sketch: no D4/D5 or Iq qualification.
-  if (!motor.beginHome(sample.pos) ||
+  // Keep the original speed-only homing criterion.
+  if (!motor.beginHome(sample.pos, powerOn) ||
       !motor.startPosition(sample.pos + cfg::homeTravelRad, cfg::homeSpeed, cfg::homeA))
     return false;
-  delay(cfg::homeStartMs);
-  if (!motor.velocity(sample.vel)) return false;
+  if (!watchFor(cfg::homeStartMs) || !motor.velocity(sample.vel)) return false;
   uint32_t stillSince = millis();
   while (elapsed(stillSince) < cfg::homeStillMs) {
     if (!motor.velocity(sample.vel)) return false;
     if (fabsf(sample.vel) > cfg::homeStillSpeed) stillSince = millis();
   }
-  return motor.endHome();
+  homeComplete = motor.endHome();
+  return homeComplete;
 }
 
 bool moveToStart(float amps) {
@@ -100,14 +165,6 @@ bool closeClamp() {
   return watchFor(cfg::clampMs);
 }
 
-bool checkMotion(float limitA) {
-  const float amps = fabsf(sample.iq);
-  if (amps > report.peakA) report.peakA = amps;
-  if (sample.pos > cfg::startRad + 0.07f) return motor.fail(F("REVERSE"));
-  if (amps > limitA * 1.10f + 0.25f) return motor.fail(F("CURRENT_HIGH"));
-  return true;
-}
-
 bool atEnd() {
   return sample.pos <= cfg::endRad ||
          (sample.pos <= cfg::endRad + cfg::endToleranceRad &&
@@ -125,18 +182,21 @@ bool preTighten() {
   if (!motor.setTarget(cfg::endRad)) return false;
   const uint32_t start = millis();
   Sampler poll;
-  Stable seated;
+  SeatWindow seated;
   while (poll.next()) {
-    if (!checkMotion(cfg::preA)) return false;
-    if (fabsf(sample.vel) > cfg::preSpeed + 0.5f) return motor.fail(F("PRE_SPEED"));
     report.preMs = elapsed(start);
+    if (!poll.checkMotion(cfg::preA, true)) return false;
     if (atEnd()) return endPart(F("ANGLE"));
-    if (report.preMs >= cfg::preTimeoutMs) return endPart(F("PRE_TIME"));
-    // Closing travel is negative. Braking current of the opposite sign cannot qualify.
-    const bool loaded = -sample.iq >= cfg::preA * cfg::seatFraction;
-    if (seated.check(sample.pos > cfg::endRad + cfg::endMarginRad &&
-                     report.preMs >= cfg::ignoreStartMs && loaded &&
-                     fabsf(sample.vel) <= cfg::stillSpeed, cfg::seatMs)) {
+    const bool confirmed = seated.update(!poll.highCurrent);
+    if (report.preMs >= uint32_t(cfg::preTimeoutMs) + cfg::seatGraceMs)
+      return endPart(F("PRE_TIME"));
+    if (!confirmed && !report.extended && report.preMs >= cfg::preTimeoutMs) {
+      // Only a recent load at low speed can earn extra observation time.
+      // The same full position and load test is still required to ramp.
+      if (seated.recent < 3) return endPart(F("PRE_TIME"));
+      report.extended = true;
+    }
+    if (confirmed) {
       report.seatRad = sample.pos;
       return true;
     }
@@ -151,13 +211,13 @@ bool holdAtLimit(const cfg::Profile &profile, Sampler &poll) {
   const uint32_t start = millis();
   bool first = true;
   while (report.holdMs < profile.holdMs) {
-    if (!poll.next(uint16_t(profile.holdMs - report.holdMs)) ||
-        !checkMotion(profile.workA)) return false;
+    if (!poll.next(uint16_t(profile.holdMs - report.holdMs))) return false;
+    report.holdMs = elapsed(start);
+    if (!poll.checkMotion(profile.workA)) return false;
     const float load = -sample.iq;
     if (first || load < report.holdMinA) report.holdMinA = load;
     if (first || load > report.holdMaxA) report.holdMaxA = load;
     first = false;
-    report.holdMs = elapsed(start);
     if (atEnd()) return endPart(F("ANGLE"));
   }
   return true;
@@ -172,9 +232,13 @@ bool finishTighten(const cfg::Profile &profile) {
   for (;;) {
     const uint32_t age = elapsed(rampStart);
     const uint16_t remaining = age < cfg::rampMs ? uint16_t(cfg::rampMs - age) : 0;
-    if (!poll.next(remaining) || !checkMotion(limit)) return false;
+    if (!poll.next(poll.highCurrent ? cfg::sampleMs : remaining)) return false;
     report.rampMs = elapsed(rampStart);
+    if (!poll.checkMotion(limit)) return false;
     if (atEnd()) return endPart(F("ANGLE"));
+    // Keep the limit fixed while confirming an overshoot. Otherwise a rising
+    // threshold could mask the next high reading. Always sample at normal cadence.
+    if (poll.highCurrent) continue;
 
     // The final write and readback belong to the ramp, not the hold.
     const bool finalStep = remaining <= cfg::sampleMs || report.rampMs >= cfg::rampMs;
@@ -189,6 +253,7 @@ bool finishTighten(const cfg::Profile &profile) {
 bool cycle(const cfg::Profile &profile) {
   report = Report{};
   report.workA = profile.workA;
+  if (!homeComplete && !calibrate(false)) return false;
   if (!moveToStart(profile.workA) || !closeClamp() || !preTighten()) return false;
   if (!report.endedBy && !finishTighten(profile)) return false;
   phase = F("STOP");
@@ -210,6 +275,14 @@ void printReport() {
   Serial.print(F(" work_A=")); Serial.print(report.workA, 2);
   Serial.print(F(" pre_ms=")); Serial.print(report.preMs);
   Serial.print(F(" seat_rad=")); Serial.print(report.seatRad, 3);
+  Serial.print(F(" seat_best=")); Serial.print(uint16_t(report.seatBest));
+  Serial.print('/'); Serial.print(uint16_t(cfg::seatWindowSamples));
+  Serial.print(F(" grace=")); Serial.print(uint16_t(report.extended));
+  if (report.endedBy && !report.rampMs && report.eligibleSamples) {
+    Serial.print(F(" pre_n=")); Serial.print(report.eligibleSamples);
+    Serial.print(F(" load_n=")); Serial.print(report.loadedSamples);
+    Serial.print(F(" slow_n=")); Serial.print(report.slowSamples);
+  }
   Serial.print(F(" ramp_ms=")); Serial.print(report.rampMs);
   Serial.print(F(" hold_ms=")); Serial.print(report.holdMs);
   Serial.print(F(" hold_A=")); Serial.print(report.holdMinA, 2);
@@ -220,15 +293,36 @@ void printReport() {
   Serial.print(F(" iq=")); Serial.println(sample.iq, 2);
 }
 
-void latchFault() {
+void abortCycle() {
   motor.stop();
   digitalWrite(cfg::clamp, LOW);
-  lastStopAttempt = millis();
+  inLock = true;
+  offTimer = switchTimer = lastStopAttempt = millis();
   Serial.print(F("FAULT ")); Serial.print(phase);
   Serial.print(' '); Serial.print(motor.error);
   Serial.print(F(" index=0x")); Serial.print(motor.lastIndex, HEX);
   if (!motor.stopConfirmed) Serial.print(F(" STOP_UNCONFIRMED"));
   printReport();
+}
+
+void serviceFault() {
+  // Never repeat a failed part. Neither a timeout nor CAN reconnection alone
+  // is a start command. The operator must release D5 and present a new part.
+  const bool empty = digitalRead(cfg::part) == HIGH;
+  if (!empty) offTimer = millis();
+  if (elapsed(lastStopAttempt) < cfg::recoveryPollMs) return;
+  if (!empty || elapsed(offTimer) <= cfg::rearmMs || digitalRead(cfg::permit) != LOW) {
+    if (!motor.stopConfirmed) {
+      motor.retryStop();
+      lastStopAttempt = millis();
+    }
+    return;
+  }
+  lastStopAttempt = millis();
+  if (!motor.recoverIdle()) return;
+  switchTimer = millis();
+  inLock = false;
+  Serial.println(F("READY after fault, waiting for new part"));
 }
 
 void setup() {
@@ -239,18 +333,13 @@ void setup() {
   pinMode(cfg::highRange, INPUT_PULLUP);
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
-  if (!calibrate()) { latchFault(); return; }
+  if (!calibrate(true)) { abortCycle(); return; }
   Serial.println(F("READY"));
 }
 
 void loop() {
   if (motor.error) {
-    // A recovered CAN bus may finally accept STOP. Never retry a tightening cycle.
-    if (!motor.stopConfirmed && elapsed(lastStopAttempt) >= 250) {
-      motor.stop();
-      lastStopAttempt = millis();
-      if (motor.stopConfirmed) Serial.println(F("STOP_CONFIRMED, fault latched"));
-    }
+    serviceFault();
     return;
   }
   const bool part = digitalRead(cfg::part) == LOW;
@@ -258,7 +347,7 @@ void loop() {
   if (permit && part) {
     if (!inLock && elapsed(switchTimer) > cfg::triggerMs) {
       const cfg::Profile &profile = digitalRead(cfg::highRange) == LOW ? cfg::high : cfg::low;
-      if (!cycle(profile)) { latchFault(); return; }
+      if (!cycle(profile)) { abortCycle(); return; }
       inLock = true;
       offTimer = millis();
       if (report.endedBy) {

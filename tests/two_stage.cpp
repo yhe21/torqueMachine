@@ -15,7 +15,15 @@ enum Scenario {
   ResetInCycle, FaultPacket, LoadLost, SampleGap, RampToEnd, MovingRamp,
   PermitDuringRamp, CanDuringRamp, EndStopLost, NearEnd, NearEndMoving,
   HoldToEnd, HoldOvercurrent, CanDuringHold, LongDrift,
-  CanInitLate, MotorLate, NoStartupEcho, HomeNoIq, HomeSlowDrift, HomeSpeedPulse
+  CanInitLate, MotorLate, NoStartupEcho, HomeNoIq, HomeSlowDrift, HomeSpeedPulse,
+  StartupSpike, SeparateSpikes, SustainedSpike, LargeSpike, LateSpike, RampOvercurrent,
+  StopFault, IdleNoReply, IdleMoving, IdleLoaded, IdleNaN, IdleWarning, ReturnPermitLost,
+  BusOff, BusOffline, RxFailure, FeedbackRange, ReverseTravel, GapBetweenSamples, RetryHomePermit,
+  AlternatingLimits, SustainedSpeed, LateCurrent, RampNoise, RampExcess, FinalRampNoise,
+  FinalRampExcess, HoldNoise, HoldExcess, HoldEndNoise, SeatNoise,
+  SeatCurrentDip, SeatSpeedNoise, SeatAngleNoise, SeatMixedNoise, LateSeat,
+  LostLateSeat, TooFewHits, MovingUnderLoad, WeakSeat, EndDuringGrace,
+  AtDeadline, LateAngleNoise
 };
 
 struct Plant {
@@ -25,9 +33,10 @@ struct Plant {
   int closeCount = 0, zeroCount = 0, starts = 0, stops = 0, enables = 0;
   int initAttempts = 0, returns = 0, homeCurrentReads = 0;
   uint32_t homeCommand = 0, homeStop = 0, lastFast = 0, motorOnlineAt = 0;
-  float stoppedPos = 0;
+  float stoppedPos = 0, homeOrigin = 0;
   std::vector<int> homeCommands;
   bool enabled = false, running = false, atFull = false;
+  bool busOff = false;
   float pos = -0.45f, vel = 0, iq = 0, target = 0, limit = 0, speed = 0;
   float seat = -1.0f, work = 4.0f;
   uint8_t mode = 0;
@@ -44,6 +53,20 @@ struct Plant {
       if (test == DropPermit && now - started > 180) permit = HIGH;
       if (test == DropPart && atFull && now - full > 70) part = HIGH;
       if (test == PermitDuringRamp && limit > 2.2f) permit = HIGH;
+      if (test == ReverseTravel) { pos = 0.0f; return; }
+      const uint32_t pre = now - started;
+      if (test == EndDuringGrace && pre >= 1520) {
+        pos = target;
+        return;
+      }
+      if ((test == StartupSpike && pre <= 12) ||
+          (test == SeparateSpikes && (pre == 10 || pre == 30)) ||
+          test == SustainedSpike || (test == LateCurrent && pre >= 110) ||
+          (test == LargeSpike && pre <= 12) ||
+          (test == LateSpike && pre == 110)) {
+        iq = test == LargeSpike ? 3.0f : -2.05f;
+        return;
+      }
       if (test == MovingSpike && now - started > 200 && now - started < 250) {
         iq = -limit;
         return;
@@ -58,10 +81,27 @@ struct Plant {
           vel = -0.5f;
         }
         iq = -0.3f;
+        if (test == SustainedSpeed) vel = -4.6f;
+        if (test == AlternatingLimits && pre >= 110 && pre < 190) {
+          // Two bad samples of one signal, then two of the other.
+          if ((pre - 110) % 40 < 20) iq = -2.05f;
+          else vel = -4.6f;
+        }
         return;
       }
       iq = test == Braking ? limit : -limit;
+      if (test == SeatNoise && speed == cfg::preSpeed && pre % 60 == 20) iq = -2.05f;
       if (test == HighCurrent) iq = -8.0f;
+      if (test == RampOvercurrent && limit > cfg::preA && !atFull) iq = -8.0f;
+      if (speed == cfg::finishSpeed && !atFull) {
+        const uint32_t t = now - rampStart;
+        if ((test == RampNoise && t >= 50 && t < 70) ||
+            (test == RampExcess && t >= 50) ||
+            (test == FinalRampNoise && t == cfg::rampMs) ||
+            (test == FinalRampExcess && t >= cfg::rampMs)) {
+          iq = -(limit * 1.10f + 0.35f);
+        }
+      }
       if (test == LoadLost && limit > 2.2f) iq = 0;
       if (test == Slip && limit > 2.2f) pos = seat - 0.40f;
       if ((test == RampToEnd || test == MovingRamp) && speed == cfg::finishSpeed && !atFull) {
@@ -74,6 +114,10 @@ struct Plant {
         if (test == NeverBuild || (test == DelayedLoad && t < 160)) iq = -0.72f * work;
         if (test == LostHold && t > 120) iq = -0.75f * work;
         if (test == HoldOvercurrent && t > 100) iq = -8.0f;
+        if ((test == HoldNoise && t >= 60 && t < 80) ||
+            (test == HoldExcess && t >= 60) ||
+            (test == HoldEndNoise && t == cfg::holdMs))
+          iq = -(work * 1.10f + 0.35f);
         if ((test == Drift && t > 100 && t <= 200) ||
             ((test == HoldToEnd || test == LongDrift) && t > 50)) {
           vel = test == Drift ? -0.5f : -0.8f;
@@ -82,6 +126,8 @@ struct Plant {
       }
       return;
     }
+    if ((test == ReturnPermitLost && returns) || (test == RetryHomePermit && enables > 1))
+      permit = HIGH;
     if (test == StartStuck && target == cfg::startRad) return;
     if (target > 1.0f && pos >= 0 && test != NoHomeStop) {
       if (test == HomeSlowDrift) { vel = 0.19f; pos += vel * 0.001f; }
@@ -123,7 +169,14 @@ void delayMicroseconds(uint16_t) { p.step(); } // accelerate timeout polling
 int mcp2515_can::begin(int speed) {
   assert(speed == CAN_1000KBPS);
   ++p.initAttempts;
+  if (p.test == BusOffline) return 1;
+  p.busOff = false;
   return p.test == CanInitLate && p.initAttempts < 3 ? 1 : CAN_OK;
+}
+int mcp2515_can::checkError() {
+  if (p.test == BusOffline || (p.test == BusOff && p.running && p.initAttempts == 1))
+    p.busOff = true;
+  return p.busOff ? 1 : CAN_OK;
 }
 int mcp2515_can::checkReceive() { return p.pending ? CAN_MSGAVAIL : 0; }
 int mcp2515_can::readMsgBufID(unsigned long *id, uint8_t *len, uint8_t *data) {
@@ -131,12 +184,16 @@ int mcp2515_can::readMsgBufID(unsigned long *id, uint8_t *len, uint8_t *data) {
   *id = p.id; *len = p.len;
   memcpy(data, p.data, 8);
   p.pending = false;
+  if (p.test == RxFailure && p.running && (*id >> 24) == 17) return 1;
+  if (p.test == GapBetweenSamples && p.running && (*id >> 24) == 17 && data[0] == 0x1A)
+    delay(45);
   return CAN_OK;
 }
 int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t len,
                             const uint8_t *data) {
   assert(ext && !rtr && len == 8 && (id & 0xFFFFFFu) == 1);
   const uint32_t issued = p.now;
+  if (p.busOff) return 7;
   if (p.test == SlowCan) delay(1);
   const int type = id >> 24;
   const int idx = data[0] | (int(data[1]) << 8);
@@ -186,7 +243,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
       case 0x7016:
         p.target = value;
         if (!p.zeroCount) {
-          assert(p.enabled && p.speed == 1.0f && fabsf(value - 5.75f) < 0.0001f);
+          assert(p.enabled && p.speed == 1.0f && fabsf(value - (p.homeOrigin + 6.2f)) < 0.0001f);
           p.homeCommand = p.now;
         } else if (value == cfg::startRad && p.speed == cfg::returnSpeed) {
           assert(p.clamp == LOW && p.limit == cfg::returnA);
@@ -205,6 +262,8 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
           // From the pre-tightening command until STOP no downward step is allowed.
           assert(p.target == cfg::endRad && p.speed == cfg::finishSpeed);
           assert(p.pos > cfg::endRad && !p.atFull && value > p.limit && value <= p.work);
+          // A pending excursion cannot be hidden by raising the current limit.
+          assert(fabsf(p.iq) <= p.limit * 1.10f + 0.25f);
           if (p.ramp.empty()) p.firstRamp = p.now;
           p.ramp.push_back(value);
           if (value == p.work) { p.full = p.now; p.atFull = true; }
@@ -215,6 +274,8 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     }
   } else assert(type == 17);
   p.id = p.enabled ? 0x02800100UL : 0x02000100UL;
+  if (p.test == StopFault && type == 4) p.id = 0x02020100UL;
+  if (p.test == IdleWarning && type == 4) { p.id = 0x15000001UL; p.data[4] = 1; }
   if (p.test == NoStartupEcho && !p.zeroCount &&
       !(type == 17 && (idx == 0x7019 || idx == 0x701B))) p.pending = false;
   if (p.test == ResetInCycle && p.running && type == 18) p.id = 0x02000100UL;
@@ -233,6 +294,36 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
   }
   if (p.test == HomeNoCan && !p.zeroCount && idx == 0x701B) p.pending = false;
   if (p.test == HomeNoIq && !p.zeroCount && idx == 0x701A) p.pending = false;
+  // Perturb individual feedback channels after contact, not the plant itself.
+  if (p.running && p.speed == cfg::preSpeed && p.pos <= p.seat) {
+    const uint32_t t = p.now - p.started;
+    if (p.test == SeatCurrentDip && idx == 0x701A && t % 60 == 0) value = -1.12f;
+    if (p.test == SeatSpeedNoise && idx == 0x701B && t % 60 == 0) value = 0.26f;
+    if (p.test == SeatAngleNoise && idx == 0x7019 && t % 60 == 0) value -= 0.028f;
+    if (p.test == SeatMixedNoise) {
+      if (idx == 0x701A && t % 120 == 0) value = -1.10f;
+      if (idx == 0x701B && t % 120 == 40) value = -0.32f;
+      if (idx == 0x7019 && t % 120 == 80) value += 0.03f;
+    }
+    if (p.test == MovingUnderLoad && idx == 0x7019) value -= 0.0004f * float(t);
+    if (idx == 0x701A) {
+      if ((p.test == LateSeat || p.test == LostLateSeat || p.test == EndDuringGrace ||
+           p.test == LateAngleNoise) &&
+          t < 1470) value = -0.3f;
+      if (p.test == AtDeadline && t < 1400) value = -0.3f;
+      if (p.test == LostLateSeat && t > 1500) value = -0.3f;
+      if (p.test == TooFewHits && t % 110 < 40) value = -0.5f;
+      if (p.test == WeakSeat) value = -1.0f;
+    }
+    if (p.test == LateAngleNoise && t == 1500 && idx == 0x7019) value += 0.04f;
+  }
+  if (!p.zeroCount && idx == 0x7019) p.homeOrigin = p.pos;
+  if (!p.enabled) {
+    if (p.test == IdleNoReply) p.pending = false;
+    if (p.test == IdleMoving && idx == 0x701B) value = 0.8f;
+    if (p.test == IdleLoaded && idx == 0x701A) value = 2.0f;
+    if (p.test == IdleNaN && idx == 0x7019) value = std::numeric_limits<float>::quiet_NaN();
+  }
   if (p.running && idx == 0x701A) {
     if (p.test == CanDown || (p.test == CanDuringRamp && p.limit > 2.2f)) p.pending = false;
     if (p.test == CanDuringHold && p.atFull && p.now - p.full > 50) p.pending = false;
@@ -240,6 +331,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     if (p.test == WrongMotor) p.id = 0x11000900UL;
     if (p.test == ShortFrame) p.len = 4;
     if (p.test == InvalidCurrent) value = std::numeric_limits<float>::quiet_NaN();
+    if (p.test == FeedbackRange) value = 24.0f;
     if (p.test == MotorFault) p.id = 0x02840100UL;
     if (p.test == FaultPacket) p.id = 0x15000001UL;
     if (p.test == SampleGap) delay(50);
@@ -263,7 +355,7 @@ void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_
   p.range = high ? LOW : HIGH;
   p.work = high ? cfg::high.workA : cfg::low.workA;
   motor = CyberGear{};
-  inLock = false;
+  inLock = homeComplete = false;
   switchTimer = offTimer = lastStopAttempt = 0;
   sample = Sample{};
   report = Report{};
@@ -302,7 +394,8 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   const uint32_t frameMs = scenario == SlowCan ? 1 : 0;
   // The pre-timer starts after reading back the target.
   assert(p.rampStart - p.started == report.preMs + frameMs);
-  assert(p.full - p.rampStart <= cfg::rampMs && report.rampMs == cfg::rampMs);
+  const uint32_t rampDuration = cfg::rampMs + (scenario == FinalRampNoise ? cfg::sampleMs : 0);
+  assert(p.full - p.rampStart <= rampDuration && report.rampMs == rampDuration);
   assert(report.holdMs >= hold && report.holdMs < uint32_t(hold + cfg::sampleMs));
   assert(p.stopped - p.rampStart == report.rampMs + report.holdMs + frameMs);
   float minimum = p.work, maximum = p.work;
@@ -310,7 +403,22 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   if (scenario == DelayedLoad) minimum = 0.72f * p.work;
   if (scenario == NeverBuild) minimum = maximum = 0.72f * p.work;
   if (scenario == LoadLost) minimum = maximum = 0;
+  if (scenario == HoldNoise || scenario == HoldEndNoise) maximum = p.work * 1.10f + 0.35f;
   assert(report.holdMinA == minimum && report.holdMaxA == maximum);
+  if (scenario == StartupSpike || scenario == SeparateSpikes) assert(report.preMs >= 200);
+  if (scenario == SeatNoise) assert(report.preMs == 330);
+  assert(report.seatBest >= cfg::seatRequired);
+  if (scenario == LateSeat || scenario == LateAngleNoise) {
+    assert(report.extended && report.preMs == 1570);
+  } else if (scenario == AtDeadline) {
+    assert(!report.extended && report.preMs == cfg::preTimeoutMs);
+  } else {
+    assert(!report.extended && report.preMs < cfg::preTimeoutMs);
+  }
+  if (scenario == SeatCurrentDip || scenario == SeatSpeedNoise || scenario == SeatAngleNoise ||
+      scenario == SeatMixedNoise) {
+    assert(report.preMs >= 320 && report.preMs <= 340 && report.seatBest < cfg::seatWindowSamples);
+  }
   if (scenario == Slip) assert(report.seatRad - p.stoppedPos > 0.35f);
   if (scenario == MovingRamp) assert(p.stoppedPos < cfg::endRad + cfg::endMarginRad);
   if (scenario == Drift) assert(fabsf(p.stoppedPos - (seat - 0.05f)) < 0.001f);
@@ -357,9 +465,19 @@ void recoverable(Scenario scenario, const char *ending, bool high = false, bool 
     assert(p.returns == 1 && fabsf(p.pos - cfg::startRad) <= 0.05f);
   }
   if (strcmp(ending, "PRE_TIME") == 0) {
-    assert(report.preMs >= cfg::preTimeoutMs && report.preMs < cfg::preTimeoutMs + cfg::sampleMs);
+    const bool expectGrace = scenario == LostLateSeat || scenario == TooFewHits ||
+                             scenario == MovingUnderLoad;
+    assert(report.extended == expectGrace);
+    assert(report.preMs == uint32_t(cfg::preTimeoutMs + (expectGrace ? cfg::seatGraceMs : 0)));
     assert(p.stopped - p.started == report.preMs);
+    assert(report.seatBest < cfg::seatRequired);
+    assert(Serial.text.find(" pre_n=") != std::string::npos);
+    if (scenario == WeakSeat || scenario == Braking || scenario == SpinOnly)
+      assert(!report.loadedSamples && report.slowSamples > 0);
+    if (scenario == MovingUnderLoad)
+      assert(report.loadedSamples > 100 && report.slowSamples > 100);
   }
+  if (scenario == EndDuringGrace) assert(report.extended && report.preMs == 1520);
   assert(p.stopped - p.started == report.preMs + report.rampMs + report.holdMs);
   if (scenario == HoldToEnd) {
     assert(report.holdMs > 0 && report.holdMs < cfg::holdMs);
@@ -386,22 +504,122 @@ void recoverable(Scenario scenario, const char *ending, bool high = false, bool 
   assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
 }
 
-void rejected(Scenario scenario, const char *why, bool home = false) {
+void faultThenNext(Scenario scenario, const char *why, bool home = false) {
   boot(scenario);
+  if (scenario == ReturnPermitLost) p.seat = -2.95f;
   if (!home) trigger();
   if (!motor.error || strcmp(why, motor.error) != 0) printf("%s\n", Serial.text.c_str());
   assert(motor.error && strcmp(why, motor.error) == 0);
   assert(p.clamp == LOW && Serial.text.find("CYCLE_DONE") == std::string::npos);
   if (home || scenario == StartStuck) assert(!p.closeCount && !p.starts);
+  assert(inLock && homeComplete == !home);
   if (home) assert(!p.zeroCount);
+  const uint32_t confirmMs = (cfg::limitConfirmSamples - 1u) * cfg::sampleMs;
+  if (scenario == SustainedSpike || scenario == SustainedSpeed)
+    assert(report.preMs == 10 + confirmMs);
+  if (scenario == LargeSpike) assert(report.preMs == 10);
+  if (scenario == SpeedFault) assert(report.preMs == 10);
+  if (scenario == LateCurrent) assert(report.preMs == 110 + confirmMs);
+  if (scenario == RampExcess) assert(report.rampMs == 50 + confirmMs && p.ramp.size() == 4);
+  if (scenario == FinalRampExcess) assert(report.rampMs == cfg::rampMs + confirmMs && !p.atFull);
+  if (scenario == HoldExcess) assert(report.holdMs == 60 + confirmMs);
+  if (scenario == HoldOvercurrent) assert(report.holdMs == 110);
   const int closes = p.closeCount;
+  const int starts = p.starts;
+  const int enables = p.enables;
   const int attempts = p.stops;
+  if (scenario == BusOff) {
+    assert(!motor.stopConfirmed && p.enabled && p.busOff);
+    poll(cfg::recoveryPollMs + 20);
+    assert(motor.stopConfirmed && !p.enabled && !p.busOff && p.initAttempts == 2);
+    assert(motor.error && inLock && p.enables == enables);
+  }
+  if (scenario == MissingStop || scenario == EndStopLost) {
+    p.part = HIGH; poll(900);
+    assert(p.stops > attempts && motor.error && !motor.stopConfirmed && p.enables == enables);
+  }
+  // The old part, a bounced switch and a restored permit cannot trigger a retry.
   p.test = Normal;
-  p.part = HIGH; poll(800);
+  p.part = LOW; p.permit = LOW; poll(1000);
+  p.part = HIGH; poll(200);
   p.part = LOW; poll(1000);
-  if (scenario == MissingStop || scenario == EndStopLost) assert(p.stops > attempts);
-  assert(p.closeCount == closes && motor.error && motor.stopConfirmed && !p.enabled);
-  printf("PASS rejected %s\n", why);
+  assert(p.closeCount == closes && motor.error && motor.stopConfirmed && !p.enabled && inLock);
+  p.part = HIGH; poll(cfg::rearmMs);
+  assert(motor.error && inLock);
+  poll(30);
+  assert(!motor.error && !inLock && motor.stopConfirmed && !p.enabled);
+  assert(p.enables == enables && p.closeCount == closes && p.clamp == LOW);
+  assert(Serial.text.find("READY after fault") != std::string::npos);
+  p.seat = -1.3f;
+  p.part = LOW; poll(240);
+  assert(p.enables == enables);
+  poll(60);
+  assert(!motor.error && p.zeroCount == 1 && homeComplete);
+  assert(p.closeCount == closes + 1 && p.starts == starts + 1);
+  assert(report.holdMs == cfg::holdMs && motor.stopConfirmed && !p.enabled && p.clamp == LOW);
+  assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
+  poll(2000);
+  assert(p.closeCount == closes + 1);
+  printf("PASS stopped on %s, fresh trigger completed\n", why);
+}
+
+void blockedRecovery(Scenario blocking) {
+  boot(SustainedSpike);
+  trigger();
+  assert(motor.error && motor.stopConfirmed && !p.enabled);
+  const int enables = p.enables;
+  p.test = blocking;
+  p.part = HIGH;
+  poll(1200);
+  assert(motor.error && inLock && !p.enabled && p.clamp == LOW && p.enables == enables);
+  // Reconnecting under an occupied switch must not start this part.
+  p.part = LOW; p.test = Normal; poll(1400);
+  assert(motor.error && p.enables == enables && p.closeCount == 1);
+  p.permit = HIGH; p.part = HIGH; poll(900);
+  assert(motor.error && p.enables == enables);
+  p.permit = LOW; poll(500);
+  assert(!motor.error && !inLock && p.enables == enables);
+  trigger();
+  assert(p.closeCount == 2 && p.starts == 2 && !motor.error && p.zeroCount == 1);
+  printf("PASS persistent reason %d blocks motion until clear\n",int(blocking));
+}
+
+void consecutiveFaults() {
+  boot(SustainedSpike);
+  for (int i = 1; i <= 2; ++i) {
+    trigger();
+    assert(motor.error && inLock && !p.enabled && p.closeCount == i);
+    if (i == 1) {
+      p.now = UINT32_MAX - 150;
+      loop();  // still pressed, reset the release timer just before wraparound
+    }
+    p.part = HIGH;
+    poll(cfg::rearmMs + 20);
+    assert(!motor.error && !inLock && !p.enabled && p.closeCount == i);
+  }
+  p.test = Normal;
+  p.range = LOW;
+  p.work = cfg::high.workA;
+  trigger();
+  assert(!motor.error && p.closeCount == 3 && p.zeroCount == 1 && report.workA == p.work);
+  assert(report.holdMs == cfg::holdMs && motor.stopConfirmed);
+  puts("PASS two faults, timer wrap and new range on third part");
+}
+
+void guardedHomeRecovery() {
+  boot(HomeNoCan);
+  assert(!homeComplete && motor.error && !p.zeroCount);
+  p.test = RetryHomePermit;
+  p.permit = LOW; p.part = HIGH;
+  poll(1000);
+  assert(!motor.error && !p.enabled && p.enables == 1);
+  p.part = LOW; poll(300);
+  assert(motor.error && strcmp(motor.error, "PERMIT_LOST") == 0);
+  assert(!homeComplete && !p.enabled && !p.zeroCount && !p.closeCount);
+  p.test = Normal; p.permit = LOW; p.part = HIGH;
+  poll(600); p.part = LOW; poll(300);
+  assert(!motor.error && homeComplete && p.zeroCount == 1 && p.closeCount == 1);
+  puts("PASS re-homing waits for a fresh trigger and respects permit");
 }
 
 void legacyStartup() {
@@ -462,6 +680,23 @@ int main() {
     for (float seat : {-0.15f, -0.75f, -1.75f, -2.8f}) normal(seat, high);
   }
   normal(-1.7f, true, MovingSpike);
+  normal(-1.0f, false, StartupSpike);
+  normal(-1.0f, true, SeparateSpikes);
+  normal(-1.0f, false, LateSpike);
+  normal(-1.0f, false, SeatNoise);
+  normal(-1.0f, false, SeatCurrentDip);
+  normal(-1.0f, true, SeatSpeedNoise);
+  normal(-1.0f, false, SeatAngleNoise);
+  normal(-1.0f, true, SeatMixedNoise);
+  normal(-1.0f, false, LateSeat, true);
+  normal(-1.0f, true, AtDeadline);
+  normal(-1.0f, true, LateAngleNoise);
+  normal(-1.0f, true, AlternatingLimits);
+  normal(-1.0f, false, RampNoise);
+  normal(-1.0f, true, FinalRampNoise);
+  normal(-1.0f, false, HoldNoise);
+  normal(-1.0f, true, HoldNoise);
+  normal(-1.0f, true, HoldEndNoise);
   normal(-1.0f, false, DelayedLoad);
   normal(-1.2f, true, Normal, true);
   normal(-2.3f, false, SlowCan);
@@ -485,34 +720,57 @@ int main() {
   assert(!motor.error && p.closeCount == 2 && report.workA == cfg::high.workA);
   puts("PASS debounce, lockout, rearm and range change");
 
-  rejected(HomeNoCan, "CAN_TIMEOUT", true);
-  rejected(StartStuck, "START_TIMEOUT");
+  faultThenNext(HomeNoCan, "CAN_TIMEOUT", true);
+  faultThenNext(StartStuck, "START_TIMEOUT");
   recoverable(NoCap, "ANGLE");
   recoverable(NearEnd, "ANGLE");
   recoverable(NearEndMoving, "ANGLE");
   recoverable(SpinOnly, "PRE_TIME", false, true);
   recoverable(Braking, "PRE_TIME");
+  recoverable(WeakSeat, "PRE_TIME", true);
+  recoverable(LostLateSeat, "PRE_TIME");
+  recoverable(TooFewHits, "PRE_TIME");
+  recoverable(MovingUnderLoad, "PRE_TIME");
+  recoverable(EndDuringGrace, "ANGLE");
   recoverable(RampToEnd, "ANGLE", true);
   recoverable(HoldToEnd, "ANGLE", true);
-  rejected(CanDown, "CAN_TIMEOUT");
-  rejected(WrongIndex, "CAN_TIMEOUT");
-  rejected(WrongMotor, "CAN_TIMEOUT");
-  rejected(ShortFrame, "CAN_TIMEOUT");
-  rejected(InvalidCurrent, "BAD_FLOAT");
-  rejected(MotorFault, "MOTOR_STATUS");
-  rejected(BadLimit, "READBACK");
-  rejected(DropPermit, "PERMIT_LOST");
-  rejected(DropPart, "PART_CHANGED");
-  rejected(MissingStop, "STOP_UNCONFIRMED");
-  rejected(TxError, "CAN_TX");
-  rejected(HighCurrent, "CURRENT_HIGH");
-  rejected(HoldOvercurrent, "CURRENT_HIGH");
-  rejected(CanDuringHold, "CAN_TIMEOUT");
-  rejected(SpeedFault, "PRE_SPEED");
-  rejected(ResetInCycle, "NOT_RUNNING");
-  rejected(FaultPacket, "MOTOR_FAULT");
-  rejected(CanDuringRamp, "CAN_TIMEOUT");
-  rejected(PermitDuringRamp, "PERMIT_LOST");
-  rejected(EndStopLost, "STOP_UNCONFIRMED");
-  rejected(SampleGap, "CAN_TIMEOUT");
+  faultThenNext(CanDown, "CAN_TIMEOUT");
+  faultThenNext(WrongIndex, "CAN_TIMEOUT");
+  faultThenNext(WrongMotor, "CAN_TIMEOUT");
+  faultThenNext(ShortFrame, "CAN_TIMEOUT");
+  faultThenNext(InvalidCurrent, "BAD_FLOAT");
+  faultThenNext(MotorFault, "MOTOR_STATUS");
+  faultThenNext(BadLimit, "READBACK");
+  faultThenNext(DropPermit, "PERMIT_LOST");
+  faultThenNext(DropPart, "PART_CHANGED");
+  faultThenNext(MissingStop, "STOP_UNCONFIRMED");
+  faultThenNext(TxError, "CAN_TX");
+  faultThenNext(HighCurrent, "CURRENT_HIGH");
+  faultThenNext(SustainedSpike, "CURRENT_HIGH");
+  faultThenNext(LargeSpike, "CURRENT_HIGH");
+  faultThenNext(LateCurrent, "CURRENT_HIGH");
+  faultThenNext(SustainedSpeed, "PRE_SPEED");
+  faultThenNext(RampExcess, "CURRENT_HIGH");
+  faultThenNext(FinalRampExcess, "CURRENT_HIGH");
+  faultThenNext(HoldExcess, "CURRENT_HIGH");
+  faultThenNext(RampOvercurrent, "CURRENT_HIGH");
+  faultThenNext(ReturnPermitLost, "PERMIT_LOST");
+  faultThenNext(HoldOvercurrent, "CURRENT_HIGH");
+  faultThenNext(CanDuringHold, "CAN_TIMEOUT");
+  faultThenNext(SpeedFault, "PRE_SPEED");
+  faultThenNext(ResetInCycle, "NOT_RUNNING");
+  faultThenNext(FaultPacket, "MOTOR_FAULT");
+  faultThenNext(CanDuringRamp, "CAN_TIMEOUT");
+  faultThenNext(PermitDuringRamp, "PERMIT_LOST");
+  faultThenNext(EndStopLost, "STOP_UNCONFIRMED");
+  faultThenNext(SampleGap, "CAN_TIMEOUT");
+  faultThenNext(GapBetweenSamples, "SAMPLE_GAP");
+  faultThenNext(FeedbackRange, "SAMPLE_RANGE");
+  faultThenNext(RxFailure, "CAN_RX");
+  faultThenNext(ReverseTravel, "REVERSE");
+  faultThenNext(BusOff, "CAN_BUS");
+  for (Scenario block : {StopFault, IdleWarning, IdleNoReply, IdleMoving, IdleLoaded, IdleNaN, BusOffline})
+    blockedRecovery(block);
+  consecutiveFaults();
+  guardedHomeRecovery();
 }
