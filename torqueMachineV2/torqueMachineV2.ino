@@ -209,6 +209,10 @@ bool endPart(const __FlashStringHelper *reason) {
   return true;
 }
 
+// Keep the seating history off the stack while printing and waiting for a part.
+#if defined(__AVR__)
+__attribute__((noinline))
+#endif
 bool preTighten() {
   phase = F("PRE");
   if (!motor.setTarget(cfg::endRad)) return false;
@@ -377,7 +381,7 @@ void setup() {
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
   if (!calibrate(true)) { abortCycle(); return; }
-  Serial.println(F("READY PHOTO-2  115200  pages 0-5"));
+  Serial.println(F("READY PHOTO-3  115200  0:all 1-6:page W:3 N:2"));
 }
 
 void loop() {
@@ -408,5 +412,5 @@ void loop() {
   }
   if (inLock && part) offTimer = millis();
   if (inLock && elapsed(offTimer) > cfg::rearmMs) inLock = false;
-  if (motor.stopConfirmed && (inLock || !part)) photo.service(report);
+  if (motor.stopConfirmed) photo.service(report);
 }

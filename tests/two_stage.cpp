@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <limits>
 #include <vector>
+#include <sstream>
+#include <cctype>
 #include "../torqueMachineV2/torqueMachineV2.ino"
 
 SerialLog Serial;
@@ -364,6 +366,7 @@ void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_
   photo = PhotoLog{};
   Serial.text.clear();
   Serial.input.clear();
+  Serial.writeBursts = -1;
   setup();
 }
 
@@ -691,13 +694,47 @@ void legacyStartup() {
   }
 }
 
-size_t photoRows(const std::string &text, char stage) {
-  size_t count = 0;
-  for (size_t i = 1; i + 2 < text.size(); ++i) {
-    if (text[i - 1] == '\n' && text[i] == stage && text[i + 1] == ' ' &&
-        (text[i + 2] == ' ' || (text[i + 2] >= '0' && text[i + 2] <= '9'))) ++count;
+struct LogSample {
+  char stage, flag;
+  int ms, pos, vel, iq, limit;
+  bool operator==(const LogSample &r) const {
+    return stage == r.stage && flag == r.flag && ms == r.ms && pos == r.pos &&
+           vel == r.vel && iq == r.iq && limit == r.limit;
   }
-  return count;
+};
+
+// Read the same ASCII table seen on the user's laptop, not private buffer data.
+std::vector<LogSample> readTable(const std::string &text) {
+  std::istringstream input(text);
+  std::vector<LogSample> rows;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty() || (line[0]!='P' && line[0]!='R' && line[0]!='H') ||
+        line.substr(0,3)=="P/R" || line.substr(0,3)=="P n") continue;
+    if (line.size() < 3 || (line[1]!=' ' && !isdigit(line[1]))) continue;
+    std::istringstream fields(line);
+    LogSample row{};
+    double pos, vel, iq, limit;
+    for (;;) {
+      assert(fields >> row.stage >> row.ms >> pos >> vel >> iq >> limit >> row.flag);
+      row.pos = int(lround(pos * 1000));
+      row.vel = int(lround(vel * 1000));
+      row.iq = int(lround(iq * 100));
+      row.limit = int(lround(limit * 100));
+      rows.push_back(row);
+      char divider;
+      if (!(fields >> divider)) break;
+      assert(divider == '|');
+    }
+  }
+  return rows;
+}
+
+size_t photoRows(const std::string &text, char stage) {
+  const auto rows = readTable(text);
+  return std::count_if(rows.begin(), rows.end(), [stage](const LogSample &row) {
+    return row.stage == stage;
+  });
 }
 
 std::string replay(char key) {
@@ -711,7 +748,7 @@ std::string replay(char key) {
   size_t column = 0;
   for (char c : Serial.text) {
     if (c == '\n') column = 0;
-    else assert(++column <= 54);
+    else assert(++column <= 114); // extra digits for extreme out-of-range readings
   }
   return Serial.text;
 }
@@ -725,29 +762,30 @@ void photoPages() {
   assert(summary.find("H Iq -4.00/-3.00") != std::string::npos);
   assert(summary.find("seat F8/8") != std::string::npos);
   assert(summary.find("cycle_ms=1188 first_hit_ms=220") != std::string::npos);
-  assert(photoRows(summary, 'P') == 3 && photoRows(summary, 'R') == 4 &&
-         photoRows(summary, 'H') == 5);
-  assert(photoRows(replay('1'), 'P') == 12);
-  const auto rise = replay('2');
-  assert(photoRows(rise, 'R') == 15);
-  assert(rise.find("R   10  -1.000   0.000  -1.50  1.50") != std::string::npos);
-  assert(rise.find("R  150  -1.000   0.000  -3.83  3.83") != std::string::npos);
-  assert(photoRows(replay('3'), 'H') == 12);
-  assert(photoRows(replay('4'), 'P') == 3); // 290 ms of pre-tightening
-  assert(photoRows(replay('5'), 'H') == 30);
+  assert(photoRows(summary, 'P') == 29 && photoRows(summary, 'R') == 15 &&
+         photoRows(summary, 'H') == 30);
+  assert(summary.find("R  10 -1.000  0.000 -1.50 1.50") != std::string::npos);
+  assert(summary.find("R 150 -1.000  0.000 -3.83 3.83") != std::string::npos);
+  const auto page1 = replay('1'), page2 = replay('2');
+  assert(page1 + page2 == summary);
+  assert(page1.find("samples=1-72/74") != std::string::npos);
+  assert(page2.find("samples=73-74/74") != std::string::npos);
+  assert(readTable(replay('N')) == readTable(summary));
+  assert(readTable(replay('w')) == readTable(summary));
   assert(replay('x').empty());
-  puts("PASS photo pages, signed feedback, active limits and read-only replay");
+  assert(replay('3').find("No such page") != std::string::npos);
+  puts("PASS full 74-sample automatic trace, page boundaries, narrow replay and read-only commands");
 
   p.part = HIGH; poll(500); p.test = SustainedSpike;
   trigger(); poll(1);
   const auto fault = Serial.text.substr(Serial.text.find("=== #2 PRE CURRENT_HIGH"));
   assert(photoRows(fault, 'P') == 3 && !photoRows(fault, 'H'));
-  assert(fault.find("-2.05  1.50 C") != std::string::npos);
-  assert(fault.find("-2.05  1.50 !") != std::string::npos);
+  assert(fault.find("-2.05 1.50 C") != std::string::npos);
+  assert(fault.find("-2.05 1.50 !") != std::string::npos);
   p.part = HIGH; p.test = Normal; poll(800);
   assert(!motor.error && replay('0') == fault);
-  assert(replay('5').find("no valid samples") != std::string::npos);
-  puts("PASS fault sample survives recovery; no mixed cycles");
+  assert(readTable(replay('1')).size() == 3);
+  puts("PASS final fault reading survives recovery; no mixed cycles");
 
   boot(CanDown); trigger(); poll(1);
   assert(Serial.text.find("PRE CAN_TIMEOUT") != std::string::npos);
@@ -759,18 +797,109 @@ void photoPages() {
   puts("PASS no fabricated rows on CAN error and no photo dump before STOP");
 
   boot(LostLateSeat); trigger();
-  assert(photoRows(replay('4'), 'P') == 16);
-  assert(replay('1').find("P 1600") != std::string::npos);
+  const auto extended = readTable(replay('0'));
+  assert(extended.size() == 160 && extended.front().ms == 10 && extended.back().ms == 1600);
+  for (size_t i=0; i<extended.size(); ++i) assert(extended[i].ms == int(i+1)*10);
   boot(LongDrift, true); p.part = LOW;
   const cfg::Profile longer{p.work, 600};
   assert(cycle(longer));
   inLock = true; offTimer = millis();
   photo.finish(phase, nullptr); photo.service(report);
-  const auto full = replay('5');
-  assert(photoRows(full, 'H') == 32 && full.find("Buffer full") != std::string::npos);
-  assert(full.find("H  600") != std::string::npos && full.find("60/60") != std::string::npos);
+  const auto full = replay('0');
+  assert(photoRows(full, 'H') == 60 && full.find("INCOMPLETE") == std::string::npos);
+  assert(full.find("H 600") != std::string::npos && full.find("60/60") != std::string::npos);
   assert(full.find("dRad -0.440") != std::string::npos);
-  puts("PASS long pre and hold windows, newest rows and full-cycle statistics");
+  puts("PASS all 160 PRE samples and all 60 samples of a longer HOLD");
+}
+
+void checkTrace(int np, int nr, int nh, bool wideValues = false) {
+  boot(Normal);
+  photo.begin();
+  photo.beforeClamp(-0.103f);
+  report.workA = 6.30f;
+  std::vector<LogSample> expected;
+  for (int i=0; i<np+nr+nh; ++i) {
+    const bool pre = i < np, ramp = !pre && i < np + nr;
+    const int j = pre ? i : ramp ? i - np : i - np - nr;
+    LogSample a{};
+    a.stage = pre ? 'P' : ramp ? 'R' : 'H';
+    a.ms = (j + 1) * 10 + ((j % 3) - 1);
+    a.pos = -103 - i*9;
+    a.vel = i%2 ? -4077 : 230;
+    a.iq = (i%2 ? -1 : 1) * (pre ? 197 : 629);
+    a.limit = pre ? 150 : ramp ? 150 + 17*j : 630;
+    a.flag = pre ? "TEVL+CS!"[j%8] : ".C!"[j%3];
+    if (wideValues) {
+      a.ms = (j+1)*((j < 4) ? 10 : 31);
+      a.pos = (i%2) ? -21000 : 19822;
+      a.vel = (i%2) ? -28896 : 30000;
+      a.iq = (i%2) ? 2258 : -2300;
+    }
+    expected.push_back(a);
+    Sample point{a.pos * 0.001f, a.vel * 0.001f, a.iq * 0.01f};
+    photo.add(a.stage, a.ms, point, a.limit * 0.01f, a.flag);
+  }
+  photo.finish(F("PRE"), nh ? nullptr : F("CURRENT_HIGH"));
+  motor.stopConfirmed = true;
+  Serial.text.clear();
+  photo.service(report);
+  auto wide = Serial.text;
+  if (!wideValues) {
+    std::istringstream lines(wide);
+    std::string line;
+    while (std::getline(lines, line)) assert(line.size() <= 102);
+  }
+  assert(wide.find("INCOMPLETE") == std::string::npos);
+  assert(readTable(wide) == expected);
+  assert(wide == replay('0'));
+  std::string pages;
+  for (int i=0; i<np+nr+nh; i+=72) pages += replay(char('1'+i/72));
+  assert(pages == wide);
+  auto narrow = replay('n');
+  assert(readTable(narrow) == expected);
+  pages.clear();
+  for (int i=0; i<np+nr+nh; i+=48) pages += replay(char('1'+i/48));
+  assert(pages == narrow);
+  assert(replay('W') == wide);
+  printf("PASS round-trip all 7 fields, both widths, %d/%d/%d samples\n",np,nr,nh);
+}
+
+void traceBoundaries() {
+  checkTrace(21,15,31); // first photo
+  checkTrace(43,0,0);   // second photo
+  checkTrace(160,18,32);
+  checkTrace(72,0,0);
+  checkTrace(73,0,0);
+  checkTrace(12,11,10,true);
+  boot(Normal);
+  photo.begin(); photo.beforeClamp(-0.150f);
+  for (int i=0; i<400; ++i)
+    photo.add('P', (i+1)*10, Sample{-0.15f,0,-1.5f},1.50f,'+');
+  photo.finish(F("PRE"),nullptr);
+  motor.stopConfirmed = true;
+  photo.service(report);
+  const auto trace = replay('0');
+  const auto rows = readTable(trace);
+  assert(trace.find("INCOMPLETE") != std::string::npos && rows.size()<400);
+  assert(rows.front().ms==10 && rows.back().ms==int(rows.size())*10);
+  puts("PASS oversized custom trace marked incomplete without overwriting start");
+
+  boot(Normal);
+  Serial.writeBursts = 0;
+  trigger();
+  assert(motor.stopConfirmed && !p.enabled && !p.clamp);
+  assert(Serial.text.find("=== #") == std::string::npos);
+  const uint32_t before = p.canFrames;
+  Serial.text.clear();
+  for (int i = 0; i < 40; ++i) {
+    Serial.writeBursts = 1;
+    poll(2);
+  }
+  assert(p.canFrames == before && p.closeCount == 1);
+  const auto slow = Serial.text;
+  Serial.writeBursts = -1;
+  assert(slow == replay('0'));
+  puts("PASS UART backpressure, no extra motion or CAN traffic, exact replay");
 }
 
 void fastSeatChecks() {
@@ -823,6 +952,7 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   legacyStartup();
   photoPages();
+  traceBoundaries();
   fastSeatChecks();
   for (bool high : {false, true}) {
     for (float seat : {-0.15f, -0.75f, -1.75f, -2.8f}) normal(seat, high);

@@ -14,6 +14,13 @@ struct SerialLog {
   std::string input;
   void begin(int) {}
   int available() { return static_cast<int>(input.size()); }
+  // Negative means always writable. Zero simulates a busy UART.
+  int writeBursts = -1;
+  int availableForWrite() {
+    if (!writeBursts) return 0;
+    if (writeBursts > 0) --writeBursts;
+    return 63;
+  }
   int read() {
     if (input.empty()) return -1;
     const int c = input.front();
