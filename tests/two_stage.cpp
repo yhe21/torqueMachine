@@ -46,7 +46,7 @@ struct Plant {
   bool enabled = false, running = false, atFull = false;
   bool busOff = false;
   float pos = -0.45f, vel = 0, iq = 0, target = 0, limit = 0, speed = 0;
-  float seat = -1.0f, work = 4.0f;
+  float seat = -1.0f, work = cfg::low.workA;
   uint8_t mode = 0;
   std::vector<float> ramp;
   unsigned long id = 0;
@@ -72,7 +72,7 @@ struct Plant {
           test == SustainedSpike || (test == LateCurrent && pre >= 110) ||
           (test == LargeSpike && pre <= 12) ||
           (test == LateSpike && pre == 110)) {
-        iq = test == LargeSpike ? 3.5f : -3.05f;
+        iq = test == LargeSpike ? 4.5f : -4.05f;
         return;
       }
       if (test == MovingSpike && now - started > 200 && now - started < 250) {
@@ -82,23 +82,23 @@ struct Plant {
       if (test == SpinOnly) { iq = -0.2f; return; }
       const bool empty = test == NoCap || test == EndStopLost || test == NearEndMoving;
       if (pos > seat || empty) {
-        vel = test == SpeedFault ? -6.0f : -speed;
+        vel = test == SpeedFault ? -5.0f : -speed;
         pos = std::max(empty ? target : seat, pos - speed * 0.001f);
         if (test == NearEndMoving && pos < -2.96f) {
           if (pos > -2.99f) pos = -2.995f;
           vel = -0.5f;
         }
         iq = -0.3f;
-        if (test == SustainedSpeed) vel = -5.6f;
+        if (test == SustainedSpeed) vel = -4.6f;
         if (test == AlternatingLimits && pre >= 110 && pre < 190) {
           // Two bad samples of one signal, then two of the other.
-          if ((pre - 110) % 40 < 20) iq = -3.05f;
-          else vel = -5.6f;
+          if ((pre - 110) % 40 < 20) iq = -4.05f;
+          else vel = -4.6f;
         }
         return;
       }
       iq = test == Braking ? limit : -limit;
-      if (test == SeatNoise && speed == cfg::preSpeed && pre % 60 == 20) iq = -3.05f;
+      if (test == SeatNoise && speed == cfg::preSpeed && pre % 60 == 20) iq = -4.05f;
       if (test == HighCurrent) iq = -8.0f;
       if (test == RampOvercurrent && limit > cfg::preA && !atFull) iq = -8.0f;
       if (speed == cfg::finishSpeed && !atFull) {
@@ -121,7 +121,7 @@ struct Plant {
         assert(target == cfg::endRad && limit == work && speed == cfg::finishSpeed);
         if (test == NeverBuild || (test == DelayedLoad && t < 160)) iq = -0.72f * work;
         if (test == LostHold && t > 120) iq = -0.75f * work;
-        if (test == HoldOvercurrent && t > 100) iq = -8.5f;
+        if (test == HoldOvercurrent && t > 100) iq = -10.9f;
         if ((test == HoldNoise && t >= 60 && t < 80) ||
             (test == HoldExcess && t >= 60) ||
             (test == HoldEndNoise && t == cfg::holdMs))
@@ -312,6 +312,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
         }
         break;
       case 0x7018:
+        assert(value > 0 && value <= cfg::maxCommandA);
         if (p.running) {
           // From the pre-tightening command until STOP no downward step is allowed.
           assert(p.target == cfg::endRad && p.speed == cfg::finishSpeed);
@@ -778,7 +779,7 @@ void startupTuning() {
     assert(!motor.error && homeComplete && p.zeroCount == 1 && p.enables == 1);
     assert(p.gainWrites == changes && p.stops == 1 + (changes != 0));
     assert(Serial.text.find("PID OK writes=" + std::to_string(changes)) != std::string::npos);
-    assert(Serial.text.find("READY PHOTO-5") != std::string::npos);
+    assert(Serial.text.find("READY PHOTO-7") != std::string::npos);
     if (changes) assert(fabsf(p.homeOrigin + 0.46f) < 0.0001f);
     for (unsigned row = 0; row < 3; ++row)
       assert(p.gainReads[row] == 3 + (changes ? 3 : 0) + ((mask >> row) & 1 ? 3 : 0));
@@ -886,18 +887,17 @@ std::string replay(char key) {
 
 void photoPages() {
   boot(LostHold);
-  p.seat = -1.21f;  // Keep the 74 samples spanning two pages at 5 rad/s.
   trigger();
   const auto summary = Serial.text.substr(Serial.text.find("=== #1 TIMED"));
   assert(summary == replay('0'));
-  assert(summary.find("H avg -3.40  >=90% 12/30") != std::string::npos);
-  assert(summary.find("H Iq -4.00/-3.00") != std::string::npos);
+  assert(summary.find("H avg -4.42  >=90% 12/30") != std::string::npos);
+  assert(summary.find("H Iq -5.20/-3.90") != std::string::npos);
   assert(summary.find("seat F8/8") != std::string::npos);
   assert(summary.find("cycle_ms=1188 first_hit_ms=220") != std::string::npos);
   assert(photoRows(summary, 'P') == 29 && photoRows(summary, 'R') == 15 &&
          photoRows(summary, 'H') == 30);
-  assert(summary.find("R  10 -1.210  0.000 -1.50 1.50") != std::string::npos);
-  assert(summary.find("R 150 -1.210  0.000 -3.83 3.83") != std::string::npos);
+  assert(summary.find("R  10 -1.000  0.000 -1.50 1.50") != std::string::npos);
+  assert(summary.find("R 150 -1.000  0.000 -4.95 4.95") != std::string::npos);
   const auto page1 = replay('1'), page2 = replay('2');
   assert(page1 + page2 == summary);
   assert(page1.find("samples=1-72/74") != std::string::npos);
@@ -912,8 +912,8 @@ void photoPages() {
   trigger(); poll(1);
   const auto fault = Serial.text.substr(Serial.text.find("=== #2 PRE CURRENT_HIGH"));
   assert(photoRows(fault, 'P') == 3 && !photoRows(fault, 'H'));
-  assert(fault.find("-3.05 1.50 C") != std::string::npos);
-  assert(fault.find("-3.05 1.50 !") != std::string::npos);
+  assert(fault.find("-4.05 1.50 C") != std::string::npos);
+  assert(fault.find("-4.05 1.50 !") != std::string::npos);
   p.part = HIGH; p.test = Normal; poll(800);
   assert(!motor.error && replay('0') == fault);
   assert(readTable(replay('1')).size() == 3);
@@ -948,7 +948,7 @@ void checkTrace(int np, int nr, int nh, bool wideValues = false) {
   boot(Normal);
   photo.begin();
   photo.beforeClamp(-0.103f);
-  report.workA = 6.30f;
+  report.workA = cfg::high.workA;
   std::vector<LogSample> expected;
   for (int i=0; i<np+nr+nh; ++i) {
     const bool pre = i < np, ramp = !pre && i < np + nr;
@@ -958,8 +958,8 @@ void checkTrace(int np, int nr, int nh, bool wideValues = false) {
     a.ms = (j + 1) * 10 + ((j % 3) - 1);
     a.pos = -103 - i*9;
     a.vel = i%2 ? -4077 : 230;
-    a.iq = (i%2 ? -1 : 1) * (pre ? 197 : 629);
-    a.limit = pre ? 150 : ramp ? 150 + 17*j : 630;
+    a.iq = (i%2 ? -1 : 1) * (pre ? 197 : 819);
+    a.limit = pre ? 150 : ramp ? 150 + 17*j : 820;
     a.flag = pre ? "TEVL+CS!"[j%8] : ".C!"[j%3];
     if (wideValues) {
       a.ms = (j+1)*((j < 4) ? 10 : 31);
@@ -1034,8 +1034,44 @@ void traceBoundaries() {
   puts("PASS UART backpressure, no extra motion or CAN traffic, exact replay");
 }
 
+void currentCommandChecks() {
+  assert(cfg::low.workA == 5.2f && cfg::high.workA == 8.2f && cfg::maxCommandA == 12.0f);
+  for (bool high : {false, true}) {
+    boot(Normal, high);
+    trigger();
+    const float expected = high ? 8.2f : 5.2f;
+    assert(!motor.error && report.workA == expected && p.ramp.back() == expected);
+    assert(report.rampMs == 150 && report.holdMs == 300);
+    const auto rows = readTable(replay('0'));
+    assert(!rows.empty() && rows.back().stage == 'H');
+    assert(rows.back().limit == (high ? 820 : 520));
+  }
+  // Exercise both current command paths above the former cap without changing defaults.
+  for (float work : {8.21f, 12.0f}) {
+    boot(Normal);
+    p.work = work;
+    p.part = LOW;
+    assert(cycle(cfg::Profile{work, cfg::holdMs}));
+    assert(p.ramp.back() == work && report.holdMaxA == work && report.holdMs == 300);
+    assert(!p.enabled && !p.clamp && motor.stopConfirmed);
+  }
+  puts("PASS accepting custom work limits through 12 A at start, ramp and hold");
+  for (float bad : {0.0f, 12.01f, std::numeric_limits<float>::quiet_NaN()}) {
+    boot(Normal);
+    const uint32_t beforeMove = p.canFrames;
+    assert(!motor.startPosition(cfg::startRad, cfg::startSpeed, bad));
+    assert(!strcmp(motor.error, "MOVE_RANGE") && p.canFrames == beforeMove);
+    boot(Normal);
+    const uint32_t beforeCurrent = p.canFrames;
+    assert(!motor.setCurrent(bad));
+    assert(!strcmp(motor.error, "CURRENT_RANGE") && p.canFrames == beforeCurrent);
+  }
+  puts("PASS both work limits reach HOLD, out-of-range commands blocked before CAN");
+}
+
 void currentTripChecks() {
-  assert(cfg::preSpeed == 5.0f && cfg::finishSpeed == 7.0f);
+  assert(cfg::preSpeed == 4.0f && cfg::finishSpeed == 7.0f);
+  assert(cfg::preA == 1.5f && cfg::preCurrentTripA == 4.0f);
   boot(Normal);
   sample = Sample{-0.17f, 0, 0};
   Sampler trace;
@@ -1046,12 +1082,35 @@ void currentTripChecks() {
   }
   puts("PASS prior photo readings stay below the new pre-tightening trip");
 
-  struct Limits { float set, threshold, immediate; };
-  for (const auto &a : {Limits{cfg::preA, 3.0f, 3.5f}, Limits{2.75f, 5.5f, 6.0f},
-                        Limits{cfg::low.workA, 8.0f, 8.5f}, Limits{cfg::high.workA, 12.6f, 13.1f}}) {
+  // Example raw reading that rounds to the PHOTO-5 display of -3.00 A.
+  photo.begin();
+  sample = Sample{-0.803f, -1.901f, -3.001f};
+  assert(trace.recordMotion('P', 242, cfg::preA));
+  sample = Sample{-0.817f, -0.631f, -3.35f};
+  assert(trace.recordMotion('P', 252, cfg::preA));
+  sample = Sample{-0.818f, 0.123f, -3.17f};
+  assert(trace.recordMotion('P', 263, cfg::preA));
+  assert(!motor.error && !trace.highCurrent);
+  photo.finish(F("PRE"), motor.error);
+  Serial.text.clear();
+  photo.service(report);
+  const auto rows = readTable(Serial.text);
+  assert(rows.size() == 3 && rows[0].iq == -300 && rows[0].flag == 'V');
+  assert(rows[1].flag == 'V' && rows[2].flag == '+');
+  for (const auto &row : rows) assert(row.limit == 150);
+  puts("PASS PHOTO-5 PRE 3.00/3.35/3.17 A readings no longer trip at 1.50 A command");
+
+  struct Limits { bool pre; float set, threshold, immediate; };
+  for (const auto &a : {Limits{true, cfg::preA, 4.0f, 4.5f},
+                        Limits{false, cfg::preA, 3.0f, 3.5f}, // first RAMP sample
+                        Limits{false, 2.75f, 5.5f, 6.0f},
+                        Limits{false, cfg::low.workA, 10.4f, 10.9f},
+                        Limits{false, cfg::high.workA, 16.4f, 16.9f},
+                        Limits{false, 11.25f, 22.5f, 23.0f},
+                        Limits{false, 12.0f, 22.5f, 23.0f}}) {
     boot(Normal);
     Sampler poller;
-    const bool pre = a.set == cfg::preA;
+    const bool pre = a.pre;
     sample = Sample{-0.25f, 0, -(a.threshold + 0.01f)};
     assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 1);
     assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 2);
@@ -1065,15 +1124,15 @@ void currentTripChecks() {
     Sampler spike;
     sample = Sample{-0.25f, 0, -a.immediate};
     assert(!spike.checkMotion(a.set, pre) && !strcmp(motor.error, "CURRENT_HIGH"));
-    printf("PASS 2x current set=%.2f threshold=%.2f immediate=%.2f\n",
-           a.set, a.threshold, a.immediate);
+    printf("PASS %s current set=%.2f threshold=%.2f immediate=%.2f\n",
+           pre ? "PRE" : "RAMP/HOLD", a.set, a.threshold, a.immediate);
   }
 }
 
 void fastSeatChecks() {
-  // Same idealized stops as PHOTO-1, now at 5 rad/s with fast confirmation.
+  // Same idealized stops as PHOTO-1, at 4 rad/s with fast confirmation.
   struct Benchmark { float stop; uint32_t oldPre, newPre; };
-  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 280}}) {
+  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 330}}) {
     boot(Normal);
     p.seat = b.stop;
     trigger();
@@ -1121,6 +1180,7 @@ int main() {
   legacyStartup();
   photoPages();
   traceBoundaries();
+  currentCommandChecks();
   currentTripChecks();
   fastSeatChecks();
   for (bool high : {false, true}) {
@@ -1131,11 +1191,11 @@ int main() {
   normal(-1.0f, true, SeparateSpikes);
   normal(-1.0f, false, LateSpike);
   // Align first contact with the same 220 ms sample in the noise patterns.
-  normal(-1.21f, false, SeatNoise);
-  normal(-1.21f, false, SeatCurrentDip);
-  normal(-1.21f, true, SeatSpeedNoise);
-  normal(-1.21f, false, SeatAngleNoise);
-  normal(-1.21f, true, SeatMixedNoise);
+  normal(-1.0f, false, SeatNoise);
+  normal(-1.0f, false, SeatCurrentDip);
+  normal(-1.0f, true, SeatSpeedNoise);
+  normal(-1.0f, false, SeatAngleNoise);
+  normal(-1.0f, true, SeatMixedNoise);
   normal(-1.0f, false, LateSeat, true);
   normal(-1.0f, true, AtDeadline);
   normal(-1.0f, true, LateAngleNoise);

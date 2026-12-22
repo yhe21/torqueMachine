@@ -51,8 +51,10 @@ struct Sampler {
     if (amps > report.peakA) report.peakA = amps;
     if (sample.pos > cfg::startRad + 0.07f) return motor.fail(F("REVERSE"));
 
-    // During the ramp, use the limit in effect when this sample was taken.
-    const float threshold = limitA * 2.0f;
+    // PRE has its own threshold. RAMP/HOLD use the active limit and leave
+    // room for the immediate trip within the motor's iqf feedback range.
+    const float threshold = pre ? cfg::preCurrentTripA :
+        fminf(limitA * 2.0f, cfg::maxFeedbackA - cfg::immediateMarginA);
     const float immediate = fmaxf(cfg::minImmediateTripA, threshold + cfg::immediateMarginA);
     if (amps > threshold) {
       if (amps >= immediate || ++highCurrent >= cfg::limitConfirmSamples)
@@ -388,7 +390,7 @@ void setup() {
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
   if (!calibrate(true)) { abortCycle(); return; }
-  Serial.println(F("READY PHOTO-5  115200  0:all 1-6:page W:3 N:2"));
+  Serial.println(F("READY PHOTO-7  115200  0:all 1-6:page W:3 N:2"));
 }
 
 void loop() {

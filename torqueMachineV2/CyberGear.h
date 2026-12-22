@@ -131,7 +131,7 @@ class CyberGear {
   bool sample(Sample &s) {
     if (!position(s.pos) || !readFloat(MechVel, s.vel) || !readFloat(Iqf, s.iq))
       return false;
-    if (fabsf(s.vel) > 30.0f || fabsf(s.iq) > 23.0f) return fail(F("SAMPLE_RANGE"));
+    if (fabsf(s.vel) > 30.0f || fabsf(s.iq) > cfg::maxFeedbackA) return fail(F("SAMPLE_RANGE"));
     return permitted();
   }
 
@@ -139,7 +139,7 @@ class CyberGear {
   // and position only AFTER enabling. No disabled-state LocRef readback.
   bool startPosition(float target, float speed, float amps) {
     if (!isfinite(target) || !(speed > 0 && speed <= 7.0f) ||
-        !(amps > 0 && amps <= 6.3f)) return fail(F("MOVE_RANGE"));
+        !(amps > 0 && amps <= cfg::maxCommandA)) return fail(F("MOVE_RANGE"));
     uint8_t readLimit[8] = {uint8_t(LimitCur & 255), uint8_t(LimitCur >> 8)};
     uint8_t mode[8] = {uint8_t(RunMode & 255), uint8_t(RunMode >> 8), 0, 0, 1};
     uint8_t data[8] = {};
@@ -158,7 +158,7 @@ class CyberGear {
   }
 
   bool setCurrent(float value) {
-    if (!(value > 0 && value <= 6.3f)) return fail(F("CURRENT_RANGE"));
+    if (!(value > 0 && value <= cfg::maxCommandA)) return fail(F("CURRENT_RANGE"));
     return writeChecked(LimitCur, value);
   }
 

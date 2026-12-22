@@ -16,13 +16,16 @@ struct Profile {
   float workA;       // Positive magnitude of the position-mode current limit.
   uint16_t holdMs;   // Elapsed time with the selected current limit.
 };
-constexpr Profile low  = {4.0f, holdMs};
-constexpr Profile high = {6.3f, holdMs};
+constexpr float maxCommandA = 12.0f; // Shared ceiling for all position-mode commands
+constexpr float maxFeedbackA = 23.0f; // CyberGear iqf (0x701A) feedback range
+constexpr Profile low  = {5.2f, holdMs};
+constexpr Profile high = {8.2f, holdMs};
 
 constexpr float startRad = -0.15f, endRad = -3.0f;
 constexpr float endMarginRad = 0.08f;     // Travel limit cannot qualify as seating.
 constexpr float endToleranceRad = 0.01f;  // Accept a settled position near the target.
-constexpr float preA = 1.5f, preSpeed = 5.0f;   // A, rad/s
+constexpr float preA = 1.5f, preSpeed = 4.0f;   // A, rad/s
+constexpr float preCurrentTripA = 4.0f;         // Measured current, PRE only
 // Independent consecutive samples for small current and pre-speed excursions.
 constexpr uint8_t limitConfirmSamples = 3;
 constexpr float minImmediateTripA = 3.0f, immediateMarginA = 0.50f;
@@ -72,8 +75,13 @@ static_assert(fastSeatMs < seatMs && fastSeatSamples <= seatWindowSamples &&
               fastSeatSpanRad > 0 && fastSeatSpanRad <= seatToleranceRad &&
               fastMinLoadA > 0 && fastMinLoadA <= preA * seatFraction &&
               fastMaxSpeed >= stillSpeed && fastMaxSpeed < preSpeed, "Check fast seating");
-static_assert(preA > 0 && preA < low.workA && low.workA <= high.workA &&
-              high.workA <= 6.3f, "Keep the original maximum working current");
+static_assert(preA > 0 && preA < low.workA && low.workA <= high.workA,
+              "Expected 0 < preA < low.workA <= high.workA");
+static_assert(high.workA <= maxCommandA, "high.workA exceeds maxCommandA");
+static_assert(preCurrentTripA > preA && preCurrentTripA + immediateMarginA <= maxFeedbackA,
+              "Check PRE current trip against preA and iqf range");
+static_assert(homeA > 0 && homeA <= maxCommandA && returnA > 0 && returnA <= maxCommandA,
+              "Check homeA and returnA against maxCommandA");
 static_assert(limitConfirmSamples > 0 && immediateMarginA > 0 &&
               immediateSpeedMargin > preSpeedMargin && preSpeedMargin > 0 &&
               recoveryPollMs > 0, "Check fault protection");
