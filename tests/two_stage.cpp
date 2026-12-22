@@ -25,7 +25,10 @@ enum Scenario {
   FinalRampExcess, HoldNoise, HoldExcess, HoldEndNoise, SeatNoise,
   SeatCurrentDip, SeatSpeedNoise, SeatAngleNoise, SeatMixedNoise, LateSeat,
   LostLateSeat, TooFewHits, MovingUnderLoad, WeakSeat, EndDuringGrace,
-  AtDeadline, LateAngleNoise
+  AtDeadline, LateAngleNoise,
+  PidMissing, PidReserved, PidUnstable, PidInvalid, PidRange, PidStopLost,
+  PidMoving, PidWriteLost, PidWriteFault, PidWriteActive, PidWrongKi,
+  PidChanged, PidLostPosition, PidSpeedNoise
 };
 
 struct Plant {
@@ -38,6 +41,8 @@ struct Plant {
   uint32_t homeCommand = 0, homeStop = 0, lastFast = 0, motorOnlineAt = 0;
   float stoppedPos = 0, homeOrigin = 0;
   std::vector<int> homeCommands;
+  float gains[3] = {0.125f, 0.0158f, 0.25f};
+  int gainReads[3] = {}, gainWrites = 0, idleSpeeds = 0;
   bool enabled = false, running = false, atFull = false;
   bool busOff = false;
   float pos = -0.45f, vel = 0, iq = 0, target = 0, limit = 0, speed = 0;
@@ -192,6 +197,43 @@ int mcp2515_can::readMsgBufID(unsigned long *id, uint8_t *len, uint8_t *data) {
     delay(45);
   return CAN_OK;
 }
+
+// The three tuning registers are independent of the simulated motion profile.
+void tuningFrame(int type, int row, const uint8_t *data, float value) {
+  const float targets[] = {0.125f, 0.0158f, 0.25f};
+  assert(cfg::applyCurrentLoopOnBoot && !p.enabled && !p.zeroCount && !p.clamp);
+  assert(!data[2] && !data[3] && (type == 17 || type == 18));
+  if (type == 18) {
+    assert(p.stops && p.idleSpeeds >= 3 && motor.stopConfirmed);
+    if (p.test == PidSpeedNoise) assert(p.idleSpeeds == 5);
+    assert(value == targets[row] && p.gains[row] != value);
+    for (int n : p.gainReads) assert(n >= 3);
+    ++p.gainWrites;
+    p.idleSpeeds = 0;
+    p.gains[row] = value;
+    p.id = 0x02000100UL;
+    if (p.test == PidWriteLost && row == 1) p.pending = false;
+    if (p.test == PidWriteFault) p.id |= 1UL << 17;
+    if (p.test == PidWriteActive) p.id |= 2UL << 22;
+    if (p.test == PidWrongKi && row == 1) p.gains[row] += 0.0001f;
+    if (p.test == PidChanged && row == 2) p.gains[0] = 1.0f;
+    return;
+  }
+  assert(value == 0);
+  p.id = 0x11000100UL;
+  memcpy(p.data, data, 2);
+  value = p.gains[row];
+  const int n = ++p.gainReads[row];
+  if (row == 2) {
+    if (p.test == PidMissing) p.pending = false;
+    if (p.test == PidReserved) p.data[3] = 1;
+    if (p.test == PidUnstable && n == 2) value += 0.001f;
+    if (p.test == PidInvalid) value = std::numeric_limits<float>::quiet_NaN();
+    if (p.test == PidRange) value = 1.01f;
+  }
+  memcpy(p.data + 4, &value, 4);
+}
+
 int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t len,
                             const uint8_t *data) {
   ++p.canFrames;
@@ -216,13 +258,19 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     if (!(type == 17 && idx == 0x701B))
       p.homeCommands.push_back(type == 18 ? idx : type == 17 ? -idx : type);
   }
+  if (idx == 0x7010 || idx == 0x7011 || idx == 0x7014) {
+    tuningFrame(type, idx == 0x7010 ? 0 : idx == 0x7011 ? 1 : 2, data, value);
+    return CAN_OK;
+  }
   if (type == 4) {
     ++p.stops;
-    assert(data[0] == 0);
-    if ((p.test == MissingStop || p.test == EndStopLost) && p.running) {
+    for (int i = 0; i < 8; ++i) assert(!data[i]);
+    if (((p.test == MissingStop || p.test == EndStopLost) && p.running) ||
+        p.test == PidStopLost) {
       p.pending = false;
       return CAN_OK;
     }
+    if (!p.enables && p.stops == 1) p.pos -= 0.01f; // settles before the home target
     if (!p.zeroCount) p.homeStop = p.now;
     if (p.running) { p.stopped = p.now; p.stoppedPos = p.pos; }
     p.enabled = p.running = false;
@@ -231,6 +279,8 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     ++p.zeroCount; p.pos = p.target = 0;
   } else if (type == 3) {
     assert(p.mode == 1 && p.clamp == LOW);
+    if (cfg::applyCurrentLoopOnBoot)
+      assert(p.gains[0] == 0.125f && p.gains[1] == 0.0158f && p.gains[2] == 0.25f);
     if (!p.zeroCount) assert(p.limit == 1.0f);
     else assert(p.permit == LOW);
     ++p.enables; p.enabled = true;
@@ -321,8 +371,16 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     }
     if (p.test == LateAngleNoise && t == 1500 && idx == 0x7019) value += 0.04f;
   }
-  if (!p.zeroCount && idx == 0x7019) p.homeOrigin = p.pos;
+  if (!p.zeroCount && idx == 0x7019) {
+    p.homeOrigin = p.pos;
+    if (p.test == PidLostPosition && p.gainWrites == 3) p.pending = false;
+  }
   if (!p.enabled) {
+    if (idx == 0x701B) {
+      ++p.idleSpeeds;
+      if (p.test == PidMoving) value = -0.5f;
+      if (p.test == PidSpeedNoise && p.idleSpeeds == 2) value = 0.22f;
+    }
     if (p.test == IdleNoReply) p.pending = false;
     if (p.test == IdleMoving && idx == 0x701B) value = 0.8f;
     if (p.test == IdleLoaded && idx == 0x701A) value = 2.0f;
@@ -350,8 +408,12 @@ void poll(uint32_t ms) {
   while (p.now - t < ms) { loop(); delay(1); }
 }
 
-void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_t online = 0) {
+void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_t online = 0,
+             unsigned originalMask = 0) {
   p = Plant{};
+  if (originalMask & 1) p.gains[0] = 1.0f;
+  if (originalMask & 2) p.gains[1] = 0.15f;
+  if (originalMask & 4) p.gains[2] = 0.1f;
   p.test = scenario;
   p.permit = permit;
   p.part = part;
@@ -644,9 +706,12 @@ void guardedHomeRecovery() {
 }
 
 void legacyStartup() {
-  // Command order in 21e542f: no STOP before homing, speed reads only after
-  // commanding the target. Positive indexes are writes, negative ones reads.
-  const std::vector<int> sequence = {-0x7019, 0x7018, -0x7018, 0x7005, 3, 0x7017, 0x7016, 4, 6};
+  // Already configured: no extra STOP or writes before the original home.
+  // Positive indexes are writes, negative ones reads.
+  std::vector<int> sequence = {-0x7019};
+  if (cfg::applyCurrentLoopOnBoot)
+    for (int idx : {0x7010, 0x7011, 0x7014}) sequence.insert(sequence.end(), 3, -idx);
+  sequence.insert(sequence.end(), {0x7018, -0x7018, 0x7005, 3, 0x7017, 0x7016, 4, 6});
   for (int d4 : {HIGH, LOW}) for (int d5 : {HIGH, LOW}) {
     powerUp(Normal, d4, d5);
     assert(!motor.error && p.homeCommands == sequence && p.homeCurrentReads == 0);
@@ -691,6 +756,70 @@ void legacyStartup() {
     trigger();
     assert(p.closeCount == 1 && p.zeroCount == 1 && !motor.error);
     printf("PASS delayed motor +%u ms, home and cycle\n",wait);
+  }
+}
+
+void startupTuning() {
+  if (!cfg::applyCurrentLoopOnBoot) {
+    powerUp(Normal, HIGH, HIGH, false, 0, 7);
+    assert(!motor.error && p.zeroCount == 1 && p.gainWrites == 0 &&
+           p.gains[0] == 1.0f && p.gains[1] == 0.15f && p.gains[2] == 0.1f);
+    for (int n : p.gainReads) assert(!n);
+    assert(Serial.text.find("PID OFF") != std::string::npos);
+    puts("PASS debugger settings untouched with startup tuning disabled");
+    return;
+  }
+
+  for (unsigned mask = 0; mask < 8; ++mask) {
+    powerUp(Normal, LOW, HIGH, false, mask == 7 ? 1000 : 0, mask);
+    const int changes = int(mask & 1) + int((mask >> 1) & 1) + int(mask >> 2);
+    assert(!motor.error && homeComplete && p.zeroCount == 1 && p.enables == 1);
+    assert(p.gainWrites == changes && p.stops == 1 + (changes != 0));
+    assert(Serial.text.find("PID OK writes=" + std::to_string(changes)) != std::string::npos);
+    assert(Serial.text.find("READY PHOTO-4") != std::string::npos);
+    if (changes) assert(fabsf(p.homeOrigin + 0.46f) < 0.0001f);
+    for (unsigned row = 0; row < 3; ++row)
+      assert(p.gainReads[row] == 3 + (changes ? 3 : 0) + ((mask >> row) & 1 ? 3 : 0));
+    trigger();
+    p.part = HIGH; poll(550);
+    trigger();
+    assert(!motor.error && p.starts == 2 && p.gainWrites == changes);
+    assert(p.zeroCount == 1 && report.holdMs == 300 && report.rampMs == 150);
+    if (mask == 7) printf("%s\n", Serial.text.substr(0, Serial.text.find("CYCLE_DONE")).c_str());
+    printf("PASS boot mask=%u writes=%d, two cycles without reconfiguring\n", mask, changes);
+  }
+
+  powerUp(PidSpeedNoise, HIGH, LOW, false, 0, 7);
+  assert(homeComplete && !motor.error && p.gainWrites == 3 && !p.closeCount);
+  puts("PASS one noisy speed reading resets idle confirmation without blocking boot");
+
+  struct Failure { Scenario problem; const char *reason; int writes; };
+  const Failure failures[] = {
+    {PidMissing, "CAN_TIMEOUT", 0}, {PidReserved, "CAN_TIMEOUT", 0},
+    {PidUnstable, "PID_UNSTABLE", 0}, {PidInvalid, "BAD_FLOAT", 0},
+    {PidRange, "PID_RANGE", 0}, {PidStopLost, "STOP_UNCONFIRMED", 0},
+    {PidMoving, "PID_MOVING", 0}, {PidWriteLost, "CAN_TIMEOUT", 2},
+    {PidWriteFault, "MOTOR_STATUS", 1}, {PidWriteActive, "NOT_RESET", 1},
+    {PidWrongKi, "PID_READBACK", 2}, {PidChanged, "PID_READBACK", 3},
+    {PidLostPosition, "CAN_TIMEOUT", 3}
+  };
+  for (const Failure &f : failures) {
+    powerUp(f.problem, LOW, LOW, false, 0, 7);
+    assert(motor.error && !strcmp(motor.error, f.reason) && p.gainWrites == f.writes);
+    assert(Serial.text.find("FAULT PID ") != std::string::npos);
+    assert(Serial.text.find("PID OK") == std::string::npos);
+    assert(!homeComplete && !p.zeroCount && !p.enables && !p.closeCount);
+    p.test = Normal;
+    poll(800);  // never restart on an occupied switch
+    assert(motor.error && !p.enables && !p.closeCount);
+    p.part = HIGH; poll(800);
+    assert(!motor.error && !homeComplete && !p.enables);
+    p.part = LOW; poll(300);
+    assert(!motor.error && homeComplete && p.zeroCount == 1 && p.starts == 1);
+    assert(p.closeCount == 1 && report.holdMs == cfg::holdMs);
+    if (f.problem == PidWriteLost) assert(p.gainWrites == 3);
+    printf("PASS boot %s after %d writes, fresh trigger verified all settings\n",
+           f.reason, f.writes);
   }
 }
 
@@ -950,6 +1079,7 @@ void fastSeatChecks() {
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  startupTuning();
   legacyStartup();
   photoPages();
   traceBoundaries();

@@ -54,6 +54,13 @@ constexpr uint16_t stopSettleMs = 100;
 constexpr uint16_t triggerMs = 250, rearmMs = 400;
 constexpr uint16_t recoveryPollMs = 250;
 
+// Temporary CyberGear RAM settings, applied before the first home motion.
+// Set false and re-upload to use the values saved by the CyberGear debugger.
+constexpr bool applyCurrentLoopOnBoot = true;
+constexpr float curKp = 0.125f, curKi = 0.0158f, curFiltGain = 0.25f;
+
+static_assert(curKp > 0 && curKp <= 200 && curKi > 0 && curKi <= 200 &&
+              curFiltGain >= 0 && curFiltGain <= 1, "Check current loop settings");
 static_assert(endRad + endMarginRad < startRad && startRad <= 0, "Check travel direction");
 static_assert(endToleranceRad > 0 && endToleranceRad < endMarginRad &&
               preTimeoutMs > ignoreStartMs + seatMs, "Check end position and pre-timeout");

@@ -160,9 +160,15 @@ struct SeatWindow {
 
 bool calibrate(bool powerOn) {
   phase = F("HOME");
+  if (!motor.beginHome(sample.pos, powerOn)) return false;
+  // A failed startup is retried under the same interlocks as an interrupted home.
+  if (cfg::applyCurrentLoopOnBoot) {
+    phase = F("PID");
+    if (!motor.configureCurrentLoop(sample.pos)) return false;
+    phase = F("HOME");
+  } else Serial.println(F("PID OFF"));
   // Keep the original speed-only homing criterion.
-  if (!motor.beginHome(sample.pos, powerOn) ||
-      !motor.startPosition(sample.pos + cfg::homeTravelRad, cfg::homeSpeed, cfg::homeA))
+  if (!motor.startPosition(sample.pos + cfg::homeTravelRad, cfg::homeSpeed, cfg::homeA))
     return false;
   if (!watchFor(cfg::homeStartMs) || !motor.velocity(sample.vel)) return false;
   uint32_t stillSince = millis();
@@ -381,7 +387,7 @@ void setup() {
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
   if (!calibrate(true)) { abortCycle(); return; }
-  Serial.println(F("READY PHOTO-3  115200  0:all 1-6:page W:3 N:2"));
+  Serial.println(F("READY PHOTO-4  115200  0:all 1-6:page W:3 N:2"));
 }
 
 void loop() {

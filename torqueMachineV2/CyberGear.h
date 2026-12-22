@@ -103,6 +103,31 @@ class CyberGear {
   bool position(float &pos) { return readFloat(MechPos, pos); }
   bool velocity(float &vel) { return readFloat(MechVel, vel); }
 
+  // Only called between initial position acquisition and homing. Type 18
+  // sets RAM values, so an Uno restart with the motor still powered can skip writes.
+  bool configureCurrentLoop(float &homePosition) {
+    float kp, ki, filter;
+    if (!readSetting(CurKp, kp) || !readSetting(CurKi, ki) ||
+        !readSetting(CurFiltGain, filter)) return false;
+    uint8_t writes = 0;
+    if (!applySetting(CurKp, kp, cfg::curKp, writes) ||
+        !applySetting(CurKi, ki, cfg::curKi, writes) ||
+        !applySetting(CurFiltGain, filter, cfg::curFiltGain, writes)) return false;
+    if (writes) {
+      // Detect a reset or a change to an earlier field during the sequence.
+      if (!confirmSetting(CurKp, cfg::curKp, kp) || !confirmSetting(CurKi, cfg::curKi, ki) ||
+          !confirmSetting(CurFiltGain, cfg::curFiltGain, filter)) return false;
+      // The shaft may have settled since the initial probe. A missing reply
+      // here must be a fault, even though the power-on probe allows retries.
+      if (!position(homePosition)) return fail(F("CAN_TIMEOUT"));
+    }
+    Serial.print(F("PID OK writes=")); Serial.print(uint16_t(writes));
+    Serial.print(F(" cur_kp=")); Serial.print(kp, 6);
+    Serial.print(F(" cur_ki=")); Serial.print(ki, 6);
+    Serial.print(F(" cur_filt_gain=")); Serial.println(filter, 6);
+    return true;
+  }
+
   bool sample(Sample &s) {
     if (!position(s.pos) || !readFloat(MechVel, s.vel) || !readFloat(Iqf, s.iq))
       return false;
@@ -145,7 +170,8 @@ class CyberGear {
  private:
   enum Command : uint8_t { Feedback = 2, Enable = 3, Stop = 4, Zero = 6,
                            Read = 17, Write = 18, Fault = 21 };
-  enum Index : uint16_t { RunMode = 0x7005, LocRef = 0x7016, LimitSpd = 0x7017,
+  enum Index : uint16_t { RunMode = 0x7005, CurKp = 0x7010, CurKi = 0x7011,
+                          CurFiltGain = 0x7014, LocRef = 0x7016, LimitSpd = 0x7017,
                           LimitCur = 0x7018, MechPos = 0x7019, Iqf = 0x701A,
                           MechVel = 0x701B };
   mcp2515_can bus{cfg::canCs};
@@ -197,10 +223,19 @@ class CyberGear {
       return 0;
     }
     if (!motorReply) return 0;
+    if (cfg::applyCurrentLoopOnBoot) {
+      if (type == Read && (uint8_t(id >> 16) || data[2] || data[3])) {
+        const uint16_t idx = indexOf(data);
+        if (idx == CurKp || idx == CurKi || idx == CurFiltGain) return 0;
+      }
+    }
     if (type == Feedback) {
       status = (id >> 22) & 3;
       if ((id >> 16) & 0x3F) fail(F("MOTOR_STATUS"));
       if (running && status != 2) fail(F("NOT_RUNNING"));
+      if (cfg::applyCurrentLoopOnBoot) {
+        if (homing && stopConfirmed && status != 0) fail(F("NOT_RESET"));
+      }
     }
     return type;
   }
@@ -261,9 +296,58 @@ class CyberGear {
     return fabsf(actual - expected) <= 0.01f || fail(F("READBACK"));
   }
 
-  bool writeChecked(uint16_t index, float value) {
+  bool writeFloat(uint16_t index, float value) {
     uint8_t data[8] = {uint8_t(index & 255), uint8_t(index >> 8)};
     memcpy(data + 4, &value, 4);
-    return exchange(Write, data) && verify(index, value);
+    return exchange(Write, data);
+  }
+
+  bool writeChecked(uint16_t index, float value) {
+    return writeFloat(index, value) && verify(index, value);
+  }
+
+  // The ordinary motion tolerance of 0.01 is too coarse for Ki = 0.0158.
+  static bool sameSetting(float a, float b) { return fabsf(a - b) <= 0.000001f; }
+
+  bool readSetting(Index idx, float &value) {
+    if (!readFloat(idx, value)) return false;
+    if (idx == CurFiltGain ? (value < 0 || value > 1) : (value <= 0 || value > 200))
+      return fail(F("PID_RANGE"));
+    for (uint8_t i = 1; i < 3; ++i) {
+      float next;
+      if (!readFloat(idx, next)) return false;
+      if (!sameSetting(next, value)) return fail(F("PID_UNSTABLE"));
+    }
+    return true;
+  }
+
+  bool confirmSetting(Index idx, float target, float &actual) {
+    if (!readSetting(idx, actual)) return false;
+    return sameSetting(actual, target) || fail(F("PID_READBACK"));
+  }
+
+  bool applySetting(Index idx, float actual, float target, uint8_t &writes) {
+    if (sameSetting(actual, target)) return true;
+    // Only require a fresh, fault-free Reset acknowledgement if writing.
+    if (!writes) {
+      lastIndex = 0;
+      if (!stop()) return false;
+    }
+    // A single noisy speed sample restarts confirmation, not the whole boot.
+    const uint32_t start = millis();
+    uint8_t still = 0;
+    while (still < 3) {
+      float speed;
+      if (!velocity(speed)) return false;
+      if (fabsf(speed) > 30.0f) return fail(F("SAMPLE_RANGE"));
+      if (fabsf(speed) <= cfg::stillSpeed) ++still;
+      else still = 0;
+      if (uint32_t(millis() - start) >= cfg::stopSettleMs) return fail(F("PID_MOVING"));
+    }
+    if (!writeFloat(idx, target)) return false;
+    delay(3);
+    if (!confirmSetting(idx, target, actual)) return false;
+    ++writes;
+    return true;
   }
 };
