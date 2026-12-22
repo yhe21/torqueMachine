@@ -3,20 +3,14 @@
 #include <SPI.h>
 #include <mcp2515_can.h>
 #include "CyberGear.h"
+#include "PhotoLog.h"
 
 CyberGear motor;
 Sample sample;
 const __FlashStringHelper *phase;
 
-struct Report {
-  float workA, seatRad, peakA, holdMinA, holdMaxA;
-  uint32_t preMs, rampMs, holdMs;
-  uint16_t eligibleSamples, loadedSamples, slowSamples;
-  uint8_t seatBest;
-  bool extended;
-  const __FlashStringHelper *endedBy;  // A non-latching end before the timed hold completes.
-};
 Report report;
+PhotoLog photo;
 
 bool inLock = false, homeComplete = false;
 uint32_t switchTimer = 0, offTimer = 0, lastStopAttempt = 0;
@@ -74,6 +68,24 @@ struct Sampler {
       highSpeed = 0;
     }
     return true;
+  }
+
+  bool recordMotion(char stage, uint32_t ms, float limitA) {
+    const bool ok = checkMotion(limitA, stage == 'P');
+    char note = '.';
+    if (!ok) note = '!';
+    else if (highCurrent) note = 'C';
+    else if (highSpeed) note = 'S';
+    else if (stage == 'P') {
+      if (ms < cfg::ignoreStartMs) note = 'T';
+      else if (sample.pos <= cfg::endRad + cfg::endMarginRad) note = 'E';
+      else if (fabsf(sample.vel) > cfg::stillSpeed) note = 'V';
+      else if (-sample.iq < cfg::preA * cfg::seatFraction) note = 'L';
+      else note = '+';
+    }
+    // Include the sample causing a trip, never a partial CAN read.
+    photo.add(stage, ms, sample, limitA, note);
+    return ok;
   }
 };
 
@@ -161,6 +173,7 @@ bool closeClamp() {
   phase = F("CLAMP");
   if (!motor.setCurrent(cfg::preA) || !motor.setSpeed(cfg::preSpeed) ||
       !motor.permitted()) return false;
+  photo.beforeClamp(sample.pos);
   digitalWrite(cfg::clamp, HIGH);
   return watchFor(cfg::clampMs);
 }
@@ -185,7 +198,7 @@ bool preTighten() {
   SeatWindow seated;
   while (poll.next()) {
     report.preMs = elapsed(start);
-    if (!poll.checkMotion(cfg::preA, true)) return false;
+    if (!poll.recordMotion('P', report.preMs, cfg::preA)) return false;
     if (atEnd()) return endPart(F("ANGLE"));
     const bool confirmed = seated.update(!poll.highCurrent);
     if (report.preMs >= uint32_t(cfg::preTimeoutMs) + cfg::seatGraceMs)
@@ -213,7 +226,7 @@ bool holdAtLimit(const cfg::Profile &profile, Sampler &poll) {
   while (report.holdMs < profile.holdMs) {
     if (!poll.next(uint16_t(profile.holdMs - report.holdMs))) return false;
     report.holdMs = elapsed(start);
-    if (!poll.checkMotion(profile.workA)) return false;
+    if (!poll.recordMotion('H', report.holdMs, profile.workA)) return false;
     const float load = -sample.iq;
     if (first || load < report.holdMinA) report.holdMinA = load;
     if (first || load > report.holdMaxA) report.holdMaxA = load;
@@ -234,7 +247,7 @@ bool finishTighten(const cfg::Profile &profile) {
     const uint16_t remaining = age < cfg::rampMs ? uint16_t(cfg::rampMs - age) : 0;
     if (!poll.next(poll.highCurrent ? cfg::sampleMs : remaining)) return false;
     report.rampMs = elapsed(rampStart);
-    if (!poll.checkMotion(limit)) return false;
+    if (!poll.recordMotion('R', report.rampMs, limit)) return false;
     if (atEnd()) return endPart(F("ANGLE"));
     // Keep the limit fixed while confirming an overshoot. Otherwise a rising
     // threshold could mask the next high reading. Always sample at normal cadence.
@@ -251,6 +264,7 @@ bool finishTighten(const cfg::Profile &profile) {
 }
 
 bool cycle(const cfg::Profile &profile) {
+  photo.begin();
   report = Report{};
   report.workA = profile.workA;
   if (!homeComplete && !calibrate(false)) return false;
@@ -272,23 +286,23 @@ bool cycle(const cfg::Profile &profile) {
 }
 
 void printReport() {
-  Serial.print(F(" work_A=")); Serial.print(report.workA, 2);
+  Serial.print(F("\n work_A=")); Serial.print(report.workA, 2);
   Serial.print(F(" pre_ms=")); Serial.print(report.preMs);
   Serial.print(F(" seat_rad=")); Serial.print(report.seatRad, 3);
-  Serial.print(F(" seat_best=")); Serial.print(uint16_t(report.seatBest));
+  Serial.print(F("\n seat_best=")); Serial.print(uint16_t(report.seatBest));
   Serial.print('/'); Serial.print(uint16_t(cfg::seatWindowSamples));
   Serial.print(F(" grace=")); Serial.print(uint16_t(report.extended));
-  if (report.endedBy && !report.rampMs && report.eligibleSamples) {
-    Serial.print(F(" pre_n=")); Serial.print(report.eligibleSamples);
+  if (report.eligibleSamples) {
+    Serial.print(F("\n pre_n=")); Serial.print(report.eligibleSamples);
     Serial.print(F(" load_n=")); Serial.print(report.loadedSamples);
     Serial.print(F(" slow_n=")); Serial.print(report.slowSamples);
   }
-  Serial.print(F(" ramp_ms=")); Serial.print(report.rampMs);
+  Serial.print(F("\n ramp_ms=")); Serial.print(report.rampMs);
   Serial.print(F(" hold_ms=")); Serial.print(report.holdMs);
   Serial.print(F(" hold_A=")); Serial.print(report.holdMinA, 2);
   Serial.print('-'); Serial.print(report.holdMaxA, 2);
-  Serial.print(F(" peak_A=")); Serial.print(report.peakA, 2);
-  Serial.print(F(" pos=")); Serial.print(sample.pos, 3);
+  Serial.print(F("\n peak_A=")); Serial.print(report.peakA, 2);
+  Serial.print(F("\n pos=")); Serial.print(sample.pos, 3);
   Serial.print(F(" vel=")); Serial.print(sample.vel, 3);
   Serial.print(F(" iq=")); Serial.println(sample.iq, 2);
 }
@@ -298,10 +312,14 @@ void abortCycle() {
   digitalWrite(cfg::clamp, LOW);
   inLock = true;
   offTimer = switchTimer = lastStopAttempt = millis();
+  photo.finish(phase, motor.error);
   Serial.print(F("FAULT ")); Serial.print(phase);
   Serial.print(' '); Serial.print(motor.error);
   Serial.print(F(" index=0x")); Serial.print(motor.lastIndex, HEX);
-  if (!motor.stopConfirmed) Serial.print(F(" STOP_UNCONFIRMED"));
+  if (!motor.stopConfirmed) {
+    Serial.println(F("\n STOP_UNCONFIRMED"));
+    return;  // Postpone the photo page while STOP retries are needed.
+  }
   printReport();
 }
 
@@ -334,12 +352,13 @@ void setup() {
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
   if (!calibrate(true)) { abortCycle(); return; }
-  Serial.println(F("READY"));
+  Serial.println(F("READY PHOTO-1  115200  pages 0-5"));
 }
 
 void loop() {
   if (motor.error) {
     serviceFault();
+    if (motor.stopConfirmed) photo.service(report);
     return;
   }
   const bool part = digitalRead(cfg::part) == LOW;
@@ -350,6 +369,7 @@ void loop() {
       if (!cycle(profile)) { abortCycle(); return; }
       inLock = true;
       offTimer = millis();
+      photo.finish(phase, nullptr);
       if (report.endedBy) {
         Serial.print(F("CYCLE_END "));
         Serial.print(report.endedBy);
@@ -363,4 +383,5 @@ void loop() {
   }
   if (inLock && part) offTimer = millis();
   if (inLock && elapsed(offTimer) > cfg::rearmMs) inLock = false;
+  if (motor.stopConfirmed && (inLock || !part)) photo.service(report);
 }

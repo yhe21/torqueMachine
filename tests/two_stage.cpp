@@ -29,6 +29,7 @@ enum Scenario {
 struct Plant {
   Scenario test = Normal;
   uint32_t now = 0, started = 0, full = 0, rampStart = 0, firstRamp = 0, stopped = 0;
+  uint32_t canFrames = 0;
   int permit = HIGH, part = HIGH, range = HIGH, clamp = LOW;
   int closeCount = 0, zeroCount = 0, starts = 0, stops = 0, enables = 0;
   int initAttempts = 0, returns = 0, homeCurrentReads = 0;
@@ -191,6 +192,7 @@ int mcp2515_can::readMsgBufID(unsigned long *id, uint8_t *len, uint8_t *data) {
 }
 int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t len,
                             const uint8_t *data) {
+  ++p.canFrames;
   assert(ext && !rtr && len == 8 && (id & 0xFFFFFFu) == 1);
   const uint32_t issued = p.now;
   if (p.busOff) return 7;
@@ -359,7 +361,9 @@ void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_
   switchTimer = offTimer = lastStopAttempt = 0;
   sample = Sample{};
   report = Report{};
+  photo = PhotoLog{};
   Serial.text.clear();
+  Serial.input.clear();
   setup();
 }
 
@@ -673,9 +677,90 @@ void legacyStartup() {
   }
 }
 
+size_t photoRows(const std::string &text, char stage) {
+  size_t count = 0;
+  for (size_t i = 1; i + 2 < text.size(); ++i) {
+    if (text[i - 1] == '\n' && text[i] == stage && text[i + 1] == ' ' &&
+        (text[i + 2] == ' ' || (text[i + 2] >= '0' && text[i + 2] <= '9'))) ++count;
+  }
+  return count;
+}
+
+std::string replay(char key) {
+  const uint32_t before = p.canFrames;
+  const int enables = p.enables, closes = p.closeCount;
+  Serial.text.clear();
+  Serial.input = std::string(1, key) + "\r\n";
+  poll(5);
+  assert(p.canFrames == before && p.enables == enables && p.closeCount == closes);
+  assert(!p.enabled && !p.clamp);
+  size_t column = 0;
+  for (char c : Serial.text) {
+    if (c == '\n') column = 0;
+    else assert(++column <= 54);
+  }
+  return Serial.text;
+}
+
+void photoPages() {
+  boot(LostHold);
+  trigger();
+  const auto summary = Serial.text.substr(Serial.text.find("=== #1 TIMED"));
+  assert(summary == replay('0'));
+  assert(summary.find("H avg -3.40  >=90% 12/30") != std::string::npos);
+  assert(summary.find("H Iq -4.00/-3.00") != std::string::npos);
+  assert(photoRows(summary, 'P') == 3 && photoRows(summary, 'R') == 4 &&
+         photoRows(summary, 'H') == 5);
+  assert(photoRows(replay('1'), 'P') == 12);
+  const auto rise = replay('2');
+  assert(photoRows(rise, 'R') == 15);
+  assert(rise.find("R   10  -1.000   0.000  -1.50  1.50") != std::string::npos);
+  assert(rise.find("R  150  -1.000   0.000  -3.83  3.83") != std::string::npos);
+  assert(photoRows(replay('3'), 'H') == 12);
+  assert(photoRows(replay('4'), 'P') == 4);
+  assert(photoRows(replay('5'), 'H') == 30);
+  assert(replay('x').empty());
+  puts("PASS photo pages, signed feedback, active limits and read-only replay");
+
+  p.part = HIGH; poll(500); p.test = SustainedSpike;
+  trigger(); poll(1);
+  const auto fault = Serial.text.substr(Serial.text.find("=== #2 PRE CURRENT_HIGH"));
+  assert(photoRows(fault, 'P') == 3 && !photoRows(fault, 'H'));
+  assert(fault.find("-2.05  1.50 C") != std::string::npos);
+  assert(fault.find("-2.05  1.50 !") != std::string::npos);
+  p.part = HIGH; p.test = Normal; poll(800);
+  assert(!motor.error && replay('0') == fault);
+  assert(replay('5').find("no valid samples") != std::string::npos);
+  puts("PASS fault sample survives recovery; no mixed cycles");
+
+  boot(CanDown); trigger(); poll(1);
+  assert(Serial.text.find("PRE CAN_TIMEOUT") != std::string::npos);
+  assert(!photoRows(replay('1'), 'P'));
+  boot(MissingStop); trigger(); poll(700);
+  assert(Serial.text.find("=== #") == std::string::npos);
+  p.test = Normal; poll(400);
+  assert(Serial.text.find("=== #1 STOP STOP_UNCONFIRMED") != std::string::npos);
+  puts("PASS no fabricated rows on CAN error and no photo dump before STOP");
+
+  boot(LostLateSeat); trigger();
+  assert(photoRows(replay('4'), 'P') == 16);
+  assert(replay('1').find("P 1600") != std::string::npos);
+  boot(LongDrift, true); p.part = LOW;
+  const cfg::Profile longer{p.work, 600};
+  assert(cycle(longer));
+  inLock = true; offTimer = millis();
+  photo.finish(phase, nullptr); photo.service(report);
+  const auto full = replay('5');
+  assert(photoRows(full, 'H') == 32 && full.find("Buffer full") != std::string::npos);
+  assert(full.find("H  600") != std::string::npos && full.find("60/60") != std::string::npos);
+  assert(full.find("dRad -0.440") != std::string::npos);
+  puts("PASS long pre and hold windows, newest rows and full-cycle statistics");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   legacyStartup();
+  photoPages();
   for (bool high : {false, true}) {
     for (float seat : {-0.15f, -0.75f, -1.75f, -2.8f}) normal(seat, high);
   }

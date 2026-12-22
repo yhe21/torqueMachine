@@ -11,12 +11,21 @@ using __FlashStringHelper = char;
 
 struct SerialLog {
   std::string text;
+  std::string input;
   void begin(int) {}
+  int available() { return static_cast<int>(input.size()); }
+  int read() {
+    if (input.empty()) return -1;
+    const int c = input.front();
+    input.erase(0, 1);
+    return c;
+  }
   void print(const char *s) { text += s; }
   void print(char c) { text += c; }
   void print(uint16_t v, int = 10) { text += std::to_string(v); }
   void print(uint32_t v) { text += std::to_string(v); }
   void print(float v, int) { text += std::to_string(v); }
+  void println() { print('\n'); }
   void println(const char *s) { print(s); print('\n'); }
   void println(float v, int digits) { print(v, digits); print('\n'); }
 };
