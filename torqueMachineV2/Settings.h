@@ -22,12 +22,12 @@ constexpr Profile high = {6.3f, holdMs};
 constexpr float startRad = -0.15f, endRad = -3.0f;
 constexpr float endMarginRad = 0.08f;     // Travel limit cannot qualify as seating.
 constexpr float endToleranceRad = 0.01f;  // Accept a settled position near the target.
-constexpr float preA = 1.5f, preSpeed = 4.0f;   // A, rad/s
+constexpr float preA = 1.5f, preSpeed = 5.0f;   // A, rad/s
 // Independent consecutive samples for small current and pre-speed excursions.
 constexpr uint8_t limitConfirmSamples = 3;
 constexpr float minImmediateTripA = 3.0f, immediateMarginA = 0.50f;
 constexpr float preSpeedMargin = 0.5f, immediateSpeedMargin = 1.0f;
-constexpr float finishSpeed = 1.0f;             // rad/s while raising the limit
+constexpr float finishSpeed = 7.0f;             // rad/s during ramp and hold
 constexpr float stillSpeed = 0.18f;             // rad/s
 constexpr float seatFraction = 0.80f;
 constexpr uint16_t ignoreStartMs = 50, seatMs = 100;
@@ -80,6 +80,6 @@ static_assert(limitConfirmSamples > 0 && immediateMarginA > 0 &&
 static_assert(low.holdMs && high.holdMs && rampMs >= sampleMs && sampleMs > 0,
               "Check ramp and hold timing");
 static_assert(seatFraction > 0 && seatFraction <= 1 &&
-              stillSpeed < finishSpeed && finishSpeed <= preSpeed,
+              preSpeed <= 7.0f && stillSpeed < finishSpeed && finishSpeed <= 7.0f,
               "Check thresholds");
 }

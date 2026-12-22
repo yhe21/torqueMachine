@@ -28,7 +28,7 @@ enum Scenario {
   AtDeadline, LateAngleNoise,
   PidMissing, PidReserved, PidUnstable, PidInvalid, PidRange, PidStopLost,
   PidMoving, PidWriteLost, PidWriteFault, PidWriteActive, PidWrongKi,
-  PidChanged, PidLostPosition, PidSpeedNoise
+  PidChanged, PidLostPosition, PidSpeedNoise, DriveOvercurrent
 };
 
 struct Plant {
@@ -72,7 +72,7 @@ struct Plant {
           test == SustainedSpike || (test == LateCurrent && pre >= 110) ||
           (test == LargeSpike && pre <= 12) ||
           (test == LateSpike && pre == 110)) {
-        iq = test == LargeSpike ? 3.0f : -2.05f;
+        iq = test == LargeSpike ? 3.5f : -3.05f;
         return;
       }
       if (test == MovingSpike && now - started > 200 && now - started < 250) {
@@ -82,23 +82,23 @@ struct Plant {
       if (test == SpinOnly) { iq = -0.2f; return; }
       const bool empty = test == NoCap || test == EndStopLost || test == NearEndMoving;
       if (pos > seat || empty) {
-        vel = test == SpeedFault ? -5.0f : -speed;
+        vel = test == SpeedFault ? -6.0f : -speed;
         pos = std::max(empty ? target : seat, pos - speed * 0.001f);
         if (test == NearEndMoving && pos < -2.96f) {
           if (pos > -2.99f) pos = -2.995f;
           vel = -0.5f;
         }
         iq = -0.3f;
-        if (test == SustainedSpeed) vel = -4.6f;
+        if (test == SustainedSpeed) vel = -5.6f;
         if (test == AlternatingLimits && pre >= 110 && pre < 190) {
           // Two bad samples of one signal, then two of the other.
-          if ((pre - 110) % 40 < 20) iq = -2.05f;
-          else vel = -4.6f;
+          if ((pre - 110) % 40 < 20) iq = -3.05f;
+          else vel = -5.6f;
         }
         return;
       }
       iq = test == Braking ? limit : -limit;
-      if (test == SeatNoise && speed == cfg::preSpeed && pre % 60 == 20) iq = -2.05f;
+      if (test == SeatNoise && speed == cfg::preSpeed && pre % 60 == 20) iq = -3.05f;
       if (test == HighCurrent) iq = -8.0f;
       if (test == RampOvercurrent && limit > cfg::preA && !atFull) iq = -8.0f;
       if (speed == cfg::finishSpeed && !atFull) {
@@ -107,7 +107,7 @@ struct Plant {
             (test == RampExcess && t >= 50) ||
             (test == FinalRampNoise && t == cfg::rampMs) ||
             (test == FinalRampExcess && t >= cfg::rampMs)) {
-          iq = -(limit * 1.10f + 0.35f);
+          iq = -(limit * 2.0f + 0.10f);
         }
       }
       if (test == LoadLost && limit > 2.2f) iq = 0;
@@ -121,11 +121,11 @@ struct Plant {
         assert(target == cfg::endRad && limit == work && speed == cfg::finishSpeed);
         if (test == NeverBuild || (test == DelayedLoad && t < 160)) iq = -0.72f * work;
         if (test == LostHold && t > 120) iq = -0.75f * work;
-        if (test == HoldOvercurrent && t > 100) iq = -8.0f;
+        if (test == HoldOvercurrent && t > 100) iq = -8.5f;
         if ((test == HoldNoise && t >= 60 && t < 80) ||
             (test == HoldExcess && t >= 60) ||
             (test == HoldEndNoise && t == cfg::holdMs))
-          iq = -(work * 1.10f + 0.35f);
+          iq = -(work * 2.0f + 0.10f);
         if ((test == Drift && t > 100 && t <= 200) ||
             ((test == HoldToEnd || test == LongDrift) && t > 50)) {
           vel = test == Drift ? -0.5f : -0.8f;
@@ -317,7 +317,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
           assert(p.target == cfg::endRad && p.speed == cfg::finishSpeed);
           assert(p.pos > cfg::endRad && !p.atFull && value > p.limit && value <= p.work);
           // A pending excursion cannot be hidden by raising the current limit.
-          assert(fabsf(p.iq) <= p.limit * 1.10f + 0.25f);
+          assert(fabsf(p.iq) <= p.limit * 2.0f);
           if (p.ramp.empty()) p.firstRamp = p.now;
           p.ramp.push_back(value);
           if (value == p.work) { p.full = p.now; p.atFull = true; }
@@ -395,6 +395,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     if (p.test == InvalidCurrent) value = std::numeric_limits<float>::quiet_NaN();
     if (p.test == FeedbackRange) value = 24.0f;
     if (p.test == MotorFault) p.id = 0x02840100UL;
+    if (p.test == DriveOvercurrent) p.id = 0x02820100UL;  // feedback bit 17
     if (p.test == FaultPacket) p.id = 0x15000001UL;
     if (p.test == SampleGap) delay(50);
     if (p.test == TxError) { p.pending = false; return 7; }
@@ -476,7 +477,7 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   if (scenario == DelayedLoad) minimum = 0.72f * p.work;
   if (scenario == NeverBuild) minimum = maximum = 0.72f * p.work;
   if (scenario == LoadLost) minimum = maximum = 0;
-  if (scenario == HoldNoise || scenario == HoldEndNoise) maximum = p.work * 1.10f + 0.35f;
+  if (scenario == HoldNoise || scenario == HoldEndNoise) maximum = p.work * 2.0f + 0.10f;
   assert(report.holdMinA == minimum && report.holdMaxA == maximum);
   if (scenario == StartupSpike || scenario == SeparateSpikes) assert(report.preMs >= 200);
   if (report.fastHits) {
@@ -601,6 +602,7 @@ void faultThenNext(Scenario scenario, const char *why, bool home = false) {
   if (scenario == SustainedSpike || scenario == SustainedSpeed)
     assert(report.preMs == 10 + confirmMs);
   if (scenario == LargeSpike) assert(report.preMs == 10);
+  if (scenario == DriveOvercurrent) assert(report.preMs == 0);
   if (scenario == SpeedFault) assert(report.preMs == 10);
   if (scenario == LateCurrent) assert(report.preMs == 110 + confirmMs);
   if (scenario == RampExcess) assert(report.rampMs == 50 + confirmMs && p.ramp.size() == 4);
@@ -776,7 +778,7 @@ void startupTuning() {
     assert(!motor.error && homeComplete && p.zeroCount == 1 && p.enables == 1);
     assert(p.gainWrites == changes && p.stops == 1 + (changes != 0));
     assert(Serial.text.find("PID OK writes=" + std::to_string(changes)) != std::string::npos);
-    assert(Serial.text.find("READY PHOTO-4") != std::string::npos);
+    assert(Serial.text.find("READY PHOTO-5") != std::string::npos);
     if (changes) assert(fabsf(p.homeOrigin + 0.46f) < 0.0001f);
     for (unsigned row = 0; row < 3; ++row)
       assert(p.gainReads[row] == 3 + (changes ? 3 : 0) + ((mask >> row) & 1 ? 3 : 0));
@@ -884,6 +886,7 @@ std::string replay(char key) {
 
 void photoPages() {
   boot(LostHold);
+  p.seat = -1.21f;  // Keep the 74 samples spanning two pages at 5 rad/s.
   trigger();
   const auto summary = Serial.text.substr(Serial.text.find("=== #1 TIMED"));
   assert(summary == replay('0'));
@@ -893,8 +896,8 @@ void photoPages() {
   assert(summary.find("cycle_ms=1188 first_hit_ms=220") != std::string::npos);
   assert(photoRows(summary, 'P') == 29 && photoRows(summary, 'R') == 15 &&
          photoRows(summary, 'H') == 30);
-  assert(summary.find("R  10 -1.000  0.000 -1.50 1.50") != std::string::npos);
-  assert(summary.find("R 150 -1.000  0.000 -3.83 3.83") != std::string::npos);
+  assert(summary.find("R  10 -1.210  0.000 -1.50 1.50") != std::string::npos);
+  assert(summary.find("R 150 -1.210  0.000 -3.83 3.83") != std::string::npos);
   const auto page1 = replay('1'), page2 = replay('2');
   assert(page1 + page2 == summary);
   assert(page1.find("samples=1-72/74") != std::string::npos);
@@ -909,8 +912,8 @@ void photoPages() {
   trigger(); poll(1);
   const auto fault = Serial.text.substr(Serial.text.find("=== #2 PRE CURRENT_HIGH"));
   assert(photoRows(fault, 'P') == 3 && !photoRows(fault, 'H'));
-  assert(fault.find("-2.05 1.50 C") != std::string::npos);
-  assert(fault.find("-2.05 1.50 !") != std::string::npos);
+  assert(fault.find("-3.05 1.50 C") != std::string::npos);
+  assert(fault.find("-3.05 1.50 !") != std::string::npos);
   p.part = HIGH; p.test = Normal; poll(800);
   assert(!motor.error && replay('0') == fault);
   assert(readTable(replay('1')).size() == 3);
@@ -1031,11 +1034,46 @@ void traceBoundaries() {
   puts("PASS UART backpressure, no extra motion or CAN traffic, exact replay");
 }
 
+void currentTripChecks() {
+  assert(cfg::preSpeed == 5.0f && cfg::finishSpeed == 7.0f);
+  boot(Normal);
+  sample = Sample{-0.17f, 0, 0};
+  Sampler trace;
+  // The earlier 42/52/62 ms trip and the two PHOTO-4 excursions.
+  for (float iq : {-1.91f, -2.47f, -1.99f, -1.97f, -2.04f, -1.85f}) {
+    sample.iq = iq;
+    assert(trace.checkMotion(cfg::preA, true) && !trace.highCurrent);
+  }
+  puts("PASS prior photo readings stay below the new pre-tightening trip");
+
+  struct Limits { float set, threshold, immediate; };
+  for (const auto &a : {Limits{cfg::preA, 3.0f, 3.5f}, Limits{2.75f, 5.5f, 6.0f},
+                        Limits{cfg::low.workA, 8.0f, 8.5f}, Limits{cfg::high.workA, 12.6f, 13.1f}}) {
+    boot(Normal);
+    Sampler poller;
+    const bool pre = a.set == cfg::preA;
+    sample = Sample{-0.25f, 0, -(a.threshold + 0.01f)};
+    assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 1);
+    assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 2);
+    sample.iq = -a.threshold;
+    assert(poller.checkMotion(a.set, pre) && !poller.highCurrent);
+    sample.iq = a.immediate - 0.01f;
+    assert(poller.checkMotion(a.set, pre) && poller.checkMotion(a.set, pre));
+    assert(!poller.checkMotion(a.set, pre) && !strcmp(motor.error, "CURRENT_HIGH"));
+
+    boot(Normal);
+    Sampler spike;
+    sample = Sample{-0.25f, 0, -a.immediate};
+    assert(!spike.checkMotion(a.set, pre) && !strcmp(motor.error, "CURRENT_HIGH"));
+    printf("PASS 2x current set=%.2f threshold=%.2f immediate=%.2f\n",
+           a.set, a.threshold, a.immediate);
+  }
+}
+
 void fastSeatChecks() {
-  // Compare the same idealized contact positions with PHOTO-1 at unchanged
-  // travel speed. The two photographed runs did not include every CAN sample.
+  // Same idealized stops as PHOTO-1, now at 5 rad/s with fast confirmation.
   struct Benchmark { float stop; uint32_t oldPre, newPre; };
-  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 330}}) {
+  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 280}}) {
     boot(Normal);
     p.seat = b.stop;
     trigger();
@@ -1083,6 +1121,7 @@ int main() {
   legacyStartup();
   photoPages();
   traceBoundaries();
+  currentTripChecks();
   fastSeatChecks();
   for (bool high : {false, true}) {
     for (float seat : {-0.15f, -0.75f, -1.75f, -2.8f}) normal(seat, high);
@@ -1091,11 +1130,12 @@ int main() {
   normal(-1.0f, false, StartupSpike);
   normal(-1.0f, true, SeparateSpikes);
   normal(-1.0f, false, LateSpike);
-  normal(-1.0f, false, SeatNoise);
-  normal(-1.0f, false, SeatCurrentDip);
-  normal(-1.0f, true, SeatSpeedNoise);
-  normal(-1.0f, false, SeatAngleNoise);
-  normal(-1.0f, true, SeatMixedNoise);
+  // Align first contact with the same 220 ms sample in the noise patterns.
+  normal(-1.21f, false, SeatNoise);
+  normal(-1.21f, false, SeatCurrentDip);
+  normal(-1.21f, true, SeatSpeedNoise);
+  normal(-1.21f, false, SeatAngleNoise);
+  normal(-1.21f, true, SeatMixedNoise);
   normal(-1.0f, false, LateSeat, true);
   normal(-1.0f, true, AtDeadline);
   normal(-1.0f, true, LateAngleNoise);
@@ -1114,7 +1154,7 @@ int main() {
   normal(-1.0f, true, Slip);
   normal(-1.0f, false, LoadLost, true);
   normal(-1.0f, true, NeverBuild);
-  normal(-2.8f, false, MovingRamp);
+  normal(-1.9f, false, MovingRamp);  // 7 rad/s for 150 ms, just short of the endpoint
   longHoldWithMotion();
 
   boot(Normal);
@@ -1148,6 +1188,7 @@ int main() {
   faultThenNext(ShortFrame, "CAN_TIMEOUT");
   faultThenNext(InvalidCurrent, "BAD_FLOAT");
   faultThenNext(MotorFault, "MOTOR_STATUS");
+  faultThenNext(DriveOvercurrent, "MOTOR_STATUS");
   faultThenNext(BadLimit, "READBACK");
   faultThenNext(DropPermit, "PERMIT_LOST");
   faultThenNext(DropPart, "PART_CHANGED");
