@@ -29,7 +29,13 @@ struct SerialLog {
   }
   void print(const char *s) { text += s; }
   void print(char c) { text += c; }
-  void print(uint16_t v, int = 10) { text += std::to_string(v); }
+  void print(uint16_t v, int base = 10) {
+    if (base == HEX) {
+      char hex[5];
+      snprintf(hex, sizeof(hex), "%X", unsigned(v));
+      text += hex;
+    } else text += std::to_string(v);
+  }
   void print(uint32_t v) { text += std::to_string(v); }
   void print(float v, int) { text += std::to_string(v); }
   void println() { print('\n'); }

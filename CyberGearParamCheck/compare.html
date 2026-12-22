@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>CyberGear 参数对比与断电复查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#182d39;font:14px/1.5 'Microsoft YaHei',system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:22px 24px}header,.bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+h1{font-size:23px;margin:0}small{color:#365a70}p{margin:8px 0}button{border:1px solid #b5cbd2;background:white;color:#173f52;padding:6px 14px;border-radius:5px;font:inherit;cursor:pointer}
+button:hover{border-color:#09746e}button.primary{background:#096d69;color:white;border-color:#096d69}
+.panel{background:white;border:1px solid #d1dde3;border-radius:10px;overflow:auto;margin:12px 0}
+.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px}
+textarea{min-width:220px;flex:1;height:54px;padding:7px;border:1px solid #c4d3db;border-radius:4px;resize:vertical;font:13px/1.45 monospace}
+table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:left;padding:6px 12px;border-bottom:1px solid #e2eaee}
+th{color:#fff;background:#184256;font-weight:500}tr:last-child td{border-bottom:0}td:first-child{font-size:13px;color:#537183}
+code,input,.num{font:14px/1.5 Consolas,monospace;font-variant-numeric:tabular-nums}code{font-weight:bold}
+input{background:#f8fafb;width:115px;padding:3px 7px;border:1px solid #c2d4dc;border-radius:4px;text-align:right}
+input:focus,textarea:focus{outline:2px solid #318981;outline-offset:1px}.num{text-align:right;color:#143f54;font-weight:bold}
+.good{color:#09695c;background:#e2f6ee}.bad{color:#913c08;background:#fff0d7}.none{color:#687f8c}.status{min-width:112px;font-size:13px}
+#msg{font-size:13px;color:#22536a}.totals{font-weight:600;background:#dcebec;border-radius:4px;padding:7px 12px}
+@media(max-width:700px){main{padding:12px}td,th{padding:6px}h1{font-size:20px}}
+@media screen and (min-width:900px) and (max-height:840px){main{padding:10px 18px}p,.panel{margin:6px 0}.controls{padding:6px 10px}textarea{height:40px}th,td{padding:4px 10px}input{padding:1px 6px}.totals{padding:5px 10px}}
+@media print{body{background:white;color:#000}main{padding:0}.controls,button,#msg{display:none}.panel{overflow:visible}th{background:white;color:black}td,th{padding:4px}input{border:0;width:100px}table{font-size:12px}.status{min-width:85px}}
+</style>
+<main>
+<header><h1>CyberGear 参数对比与断电复查</h1><button onclick="window.print()">打印 / 保存 PDF</button></header>
+<p>以调试器照片的当前值作参照。可直接填写下表，也可粘贴一整段 CG-CHECK 输出。页面仅在本机计算，不连接电机。</p>
+<div class="panel controls">
+<textarea id="paste" aria-label="串口记录" placeholder="粘贴从 === CG-CHECK 到 No writes 的完整记录"></textarea>
+<button class="primary" id="before">导入检查值</button>
+<button class="primary" id="after">导入断电后值</button>
+</div>
+<div class="bar"><span id="msg" role="status">导入会替换对应列的 8 项 CAN 值。仅调试器可见的项目请手填。</span></div>
+<div class="panel"><table>
+<thead><tr><th>类别</th><th>参数</th><th>CAN</th><th style="text-align:right">照片</th><th>检查值</th><th>对比照片</th><th>断电后值</th><th>对比照片</th></tr></thead>
+<tbody id="items"></tbody></table></div>
+<div id="summary" class="totals" aria-live="polite"></div>
+<p>先让电机待机，上传参数并导出备份。只核对同名项目。下载修改后，需让电机本体断电再上电，在任何控制程序写参数前读取右列。只重启 Arduino 不能验证电机保存。</p>
+<small>页面不会写入或自动保存数据，请在关闭前打印留档。照片值不是出厂标定；请勿照抄过温保护、减速比和转矩校准。限速、限流会随拧盖阶段变化。</small>
+</main>
+<script>
+const rows=[
+  ['电流环','cur_kp','7010',0.125],['电流环','cur_ki','7011',0.0158],
+  ['速度环','spd_kp','701F',1],['速度环','spd_ki','7020',0.002],
+  ['位置环','loc_kp','701E',30],['滤波','cur_filt_gain','7014',0.25],
+  ['滤波','spd_filt_gain','',0.1],['限速','limit_spd','7017',5],['限流','limit_cur','7018',4],
+  ['保护','overTempTime','',20000],['减速比','GearRatio','',7.75],['标定','Tq_caliType','',1]
+];
+const get=id=>document.getElementById(id);
+function update(){
+  const text=['检查','断电后'].map((title,c)=>{
+    let diff=0,ok=0,pidDiff=0,pidRead=0;
+    rows.forEach(([kind,name,idx,ref],i)=>{
+      const input=get('v'+c+i), status=get('s'+c+i), raw=input.value.trim();
+      const v=Number(raw), valid=/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) && Number.isFinite(v);
+      const match=valid && Math.abs(v-ref)<=0.000001;
+      status.textContent=!raw?(input.dataset.note||'未填'):!valid?'请核对格式':match?'一致':'不同';
+      status.className='status '+(!raw?'none':match?'good':'bad');
+      if(valid){if(match)ok++;else diff++;if(i<5){pidRead++;if(!match)pidDiff++;}}
+    });
+    return title+'  '+ok+' 项一致 · '+diff+' 项不同 · '+(rows.length-ok-diff)+' 项待查 （增益 '+pidRead+'/5，差异 '+pidDiff+'）';
+  });
+  get('summary').textContent=text.join('　　　　');
+}
+rows.forEach(([kind,name,idx,ref],i)=>{
+  const tr=get('items').insertRow();
+  tr.insertCell().textContent=kind;
+  tr.insertCell().appendChild(document.createElement('code')).textContent=name;
+  tr.insertCell().textContent=idx?'0x'+idx:'手填';
+  let v=tr.insertCell(); v.className='num';v.textContent=(i===9||i===11)?String(ref):ref.toFixed(6);
+  for(let c=0;c<2;c++){
+    const input=tr.insertCell().appendChild(document.createElement('input'));
+    input.id='v'+c+i;input.placeholder='—';input.setAttribute('aria-label',name+(c?' 断电后':' 检查'));
+    input.addEventListener('input',()=>{input.dataset.note='';update();});
+    tr.insertCell().id='s'+c+i;
+  }
+});
+function parse(c){
+  const last=get('paste').value.split(/=== CG-CHECK #/).pop();
+  const lines=last.split(/\r?\n/);
+  const changes=[];
+  for(const [i,[kind,name,idx,ref]] of rows.entries()){
+    if(!idx)continue;
+    const candidates=lines.map(s=>s.replace(/^.*?->\s*/,'').trim().split(/\s+/)).filter(a=>a[0]===name && a[1]==='0x'+idx);
+    if(candidates.length!==1||candidates[0].length!==6||Number(candidates[0][2])!==ref){
+      get('msg').textContent='无法识别完整报告，请检查 '+name+' 这一行。原表未变。';return;
+    }
+    const [,,,v,,result]=candidates[0];
+    const valid=['MATCH','DIFF'].includes(result)&&Number.isFinite(Number(v))&&Number(v)>0;
+    changes.push([i,valid?v:'',valid?'':result]);
+  }
+  for(const [i,v,note] of changes){const el=get('v'+c+i);el.value=v;el.dataset.note=note;}
+  get('msg').textContent='已导入'+(c?'断电后值':'检查值')+'。请单独核对空白项和手填项。';get('paste').value='';update();
+}
+get('before').onclick=()=>parse(0);
+get('after').onclick=()=>parse(1);
+update();
+</script>
+</html>
