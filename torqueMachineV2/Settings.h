@@ -7,7 +7,7 @@ constexpr uint8_t canCs = 9, motor = 0x01, host = 0x00;
 constexpr uint8_t clamp = 3, permit = 4, part = 5, highRange = 6;
 
 // Common timing for both ranges. Edit in milliseconds and rebuild.
-constexpr uint16_t holdMs = 300;          // Starts when the working limit is confirmed
+constexpr uint16_t holdMs = 400;          // Starts when the working limit is confirmed
 constexpr uint16_t preTimeoutMs = 1500;   // Normal pre-tightening deadline
 constexpr uint16_t seatGraceMs = 100;     // At most one extra window for late contact
 constexpr uint16_t rampMs = 150;
@@ -18,13 +18,13 @@ struct Profile {
 };
 constexpr float maxCommandA = 12.0f; // Shared ceiling for all position-mode commands
 constexpr float maxFeedbackA = 23.0f; // CyberGear iqf (0x701A) feedback range
-constexpr Profile low  = {5.2f, holdMs};
-constexpr Profile high = {8.2f, holdMs};
+constexpr Profile low  = {5.4f, holdMs};
+constexpr Profile high = {7.6f, holdMs};
 
 constexpr float startRad = -0.15f, endRad = -3.0f;
 constexpr float endMarginRad = 0.08f;     // Travel limit cannot qualify as seating.
 constexpr float endToleranceRad = 0.01f;  // Accept a settled position near the target.
-constexpr float preA = 1.5f, preSpeed = 4.0f;   // A, rad/s
+constexpr float preA = 2.0f, preSpeed = 4.0f;   // A, rad/s
 constexpr float preCurrentTripA = 4.0f;         // Measured current, PRE only
 // Independent consecutive samples for small current and pre-speed excursions.
 constexpr uint8_t limitConfirmSamples = 3;

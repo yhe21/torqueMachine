@@ -4,11 +4,11 @@
 #include <algorithm>
 #include <limits>
 #include <vector>
-#include <sstream>
-#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include "../torqueMachineV2/torqueMachineV2.ino"
 
-SerialLog Serial;
+// No Serial definition. Linking fails if the sketch calls the UART.
 enum Scenario {
   Normal, NoHomeStop, NoHomeLoad, StartStuck, NoCap, SpinOnly, Braking,
   Slip, NeverBuild, LostHold, Drift, CanDown, WrongIndex, WrongMotor, ShortFrame,
@@ -28,7 +28,7 @@ enum Scenario {
   AtDeadline, LateAngleNoise,
   PidMissing, PidReserved, PidUnstable, PidInvalid, PidRange, PidStopLost,
   PidMoving, PidWriteLost, PidWriteFault, PidWriteActive, PidWrongKi,
-  PidChanged, PidLostPosition, PidSpeedNoise, DriveOvercurrent
+  PidChanged, PidLostPosition, PidSpeedNoise, DriveOvercurrent, HoldOvershoot
 };
 
 struct Plant {
@@ -39,7 +39,9 @@ struct Plant {
   int closeCount = 0, zeroCount = 0, starts = 0, stops = 0, enables = 0;
   int initAttempts = 0, returns = 0, homeCurrentReads = 0;
   uint32_t homeCommand = 0, homeStop = 0, lastFast = 0, motorOnlineAt = 0;
-  float stoppedPos = 0, homeOrigin = 0;
+  float stoppedPos = 0, homeOrigin = 0, seatAtRamp = 0;
+  uint32_t released = 0;
+  std::vector<float> holdIq;
   std::vector<int> homeCommands;
   float gains[3] = {0.125f, 0.0158f, 0.25f};
   int gainReads[3] = {}, gainWrites = 0, idleSpeeds = 0;
@@ -118,10 +120,16 @@ struct Plant {
       }
       if (atFull) {
         const uint32_t t = now - full;
+        if (test == HoldOvershoot) {
+          // Replay the last two positions from the slipping cap, at 10 ms intervals.
+          if (t >= 380) { pos = -3.022f; vel = -3.679f; iq = 0.02f; }
+          else if (t >= 370) { pos = -2.985f; vel = -5.039f; iq = 0.48f; }
+          return;
+        }
         assert(target == cfg::endRad && limit == work && speed == cfg::finishSpeed);
         if (test == NeverBuild || (test == DelayedLoad && t < 160)) iq = -0.72f * work;
         if (test == LostHold && t > 120) iq = -0.75f * work;
-        if (test == HoldOvercurrent && t > 100) iq = -10.9f;
+        if (test == HoldOvercurrent && t > 100) iq = -11.3f;
         if ((test == HoldNoise && t >= 60 && t < 80) ||
             (test == HoldExcess && t >= 60) ||
             (test == HoldEndNoise && t == cfg::holdMs))
@@ -169,6 +177,7 @@ void digitalWrite(int pin, int value) {
     assert(fabsf(p.pos - cfg::startRad) < 0.05f);
     ++p.closeCount;
   }
+  if (value == LOW && p.clamp == HIGH) p.released = p.now;
   p.clamp = value;
 }
 uint32_t millis() { return p.now; }
@@ -291,6 +300,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
         if (p.running) {
           assert(value == cfg::finishSpeed && p.speed == cfg::preSpeed);
           p.rampStart = issued;
+          p.seatAtRamp = p.pos;
         }
         p.speed = value;
         break;
@@ -308,7 +318,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
         if (value == cfg::endRad && p.enabled) {
           assert(p.clamp == HIGH && p.speed == cfg::preSpeed && p.limit == cfg::preA);
           ++p.starts; p.started = p.now; p.running = true;
-          p.atFull = false; p.ramp.clear();
+          p.atFull = false; p.ramp.clear(); p.holdIq.clear();
         }
         break;
       case 0x7018:
@@ -384,10 +394,11 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
     }
     if (p.test == IdleNoReply) p.pending = false;
     if (p.test == IdleMoving && idx == 0x701B) value = 0.8f;
-    if (p.test == IdleLoaded && idx == 0x701A) value = 2.0f;
+    if (p.test == IdleLoaded && idx == 0x701A) value = 2.1f;
     if (p.test == IdleNaN && idx == 0x7019) value = std::numeric_limits<float>::quiet_NaN();
   }
   if (p.running && idx == 0x701A) {
+    if (p.atFull) p.holdIq.push_back(value);
     if (p.test == CanDown || (p.test == CanDuringRamp && p.limit > 2.2f)) p.pending = false;
     if (p.test == CanDuringHold && p.atFull && p.now - p.full > 50) p.pending = false;
     if (p.test == WrongIndex) p.data[0] = 0x1B;
@@ -425,12 +436,6 @@ void powerUp(Scenario scenario, int permit, int part, bool high = false, uint32_
   motor = CyberGear{};
   inLock = homeComplete = false;
   switchTimer = offTimer = lastStopAttempt = 0;
-  sample = Sample{};
-  report = Report{};
-  photo = PhotoLog{};
-  Serial.text.clear();
-  Serial.input.clear();
-  Serial.writeBursts = -1;
   setup();
 }
 
@@ -450,70 +455,55 @@ void trigger() {
   poll(300);
 }
 
+// Derive phase durations from the fake CAN bus, without a firmware report.
 void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false) {
   boot(scenario, high);
   p.seat = seat;
   if (wrap) { p.now = UINT32_MAX - 950; loop(); }
   trigger();
-  if (motor.error) printf("%s\n", Serial.text.c_str());
-  assert(!motor.error && motor.stopConfirmed && p.clamp == LOW);
-  assert(!report.endedBy && p.atFull);
-  const auto hold = high ? cfg::high.holdMs : cfg::low.holdMs;
+  assert(!motor.error && motor.stopConfirmed && p.clamp == LOW && p.atFull);
   assert(p.ramp.size() > 5 && p.ramp.back() == p.work);
-  const uint32_t observation = report.fastHits ? cfg::fastSeatMs : cfg::seatMs;
-  assert(report.firstHitMs >= cfg::ignoreStartMs);
-  assert(report.preMs >= report.firstHitMs + observation);
-  assert(p.firstRamp - p.started >= cfg::ignoreStartMs + observation);
-  assert(report.cycleMs > report.preMs + report.rampMs + report.holdMs);
-  assert(fabsf(report.seatRad - seat) < 0.001f);
   const uint32_t frameMs = scenario == SlowCan ? 1 : 0;
-  // The pre-timer starts after reading back the target.
-  assert(p.rampStart - p.started == report.preMs + frameMs);
-  const uint32_t rampDuration = cfg::rampMs + (scenario == FinalRampNoise ? cfg::sampleMs : 0);
-  assert(p.full - p.rampStart <= rampDuration && report.rampMs == rampDuration);
-  assert(report.holdMs >= hold && report.holdMs < uint32_t(hold + cfg::sampleMs));
-  assert(p.stopped - p.rampStart == report.rampMs + report.holdMs + frameMs);
+  const uint32_t pre = p.rampStart - p.started - frameMs;
+  const uint32_t ramp = p.full + frameMs - p.rampStart;
+  const uint32_t hold = p.stopped - p.full - 2 * frameMs;
+  const uint32_t requested = high ? cfg::high.holdMs : cfg::low.holdMs;
+  assert(pre >= cfg::ignoreStartMs + cfg::fastSeatMs);
+  assert(p.firstRamp - p.started >= cfg::ignoreStartMs + cfg::fastSeatMs);
+  assert(fabsf(p.seatAtRamp - seat) < 0.001f);
+  assert(ramp == uint32_t(cfg::rampMs + (scenario == FinalRampNoise ? cfg::sampleMs : 0)));
+  assert(hold >= requested && hold < requested + cfg::sampleMs);
+  assert(p.released - p.stopped == cfg::stopSettleMs);
+  assert(!p.holdIq.empty());
   float minimum = p.work, maximum = p.work;
   if (scenario == LostHold) minimum = 0.75f * p.work;
   if (scenario == DelayedLoad) minimum = 0.72f * p.work;
   if (scenario == NeverBuild) minimum = maximum = 0.72f * p.work;
   if (scenario == LoadLost) minimum = maximum = 0;
   if (scenario == HoldNoise || scenario == HoldEndNoise) maximum = p.work * 2.0f + 0.10f;
-  assert(report.holdMinA == minimum && report.holdMaxA == maximum);
-  if (scenario == StartupSpike || scenario == SeparateSpikes) assert(report.preMs >= 200);
-  if (report.fastHits) {
-    assert(report.fastHits >= cfg::fastSeatRequired && report.fastHits <= cfg::fastSeatSamples);
-    assert(Serial.text.find("seat F") != std::string::npos);
-  } else {
-    assert(report.seatBest >= cfg::seatRequired);
-    assert(Serial.text.find("seat N") != std::string::npos);
-  }
-  if (scenario == MovingSpike) assert(report.preMs >= 250 + cfg::fastSeatMs);
+  assert(-*std::max_element(p.holdIq.begin(), p.holdIq.end()) == minimum);
+  assert(-*std::min_element(p.holdIq.begin(), p.holdIq.end()) == maximum);
+  if (scenario == StartupSpike || scenario == SeparateSpikes) assert(pre >= 200);
+  if (scenario == MovingSpike) assert(pre >= 250 + cfg::fastSeatMs);
   if (scenario == LateSeat || scenario == LateAngleNoise) {
-    assert(report.extended && report.preMs == 1470 + observation);
-    assert(bool(report.fastHits) == (scenario == LateSeat));
+    assert(pre > cfg::preTimeoutMs);
+    assert(pre == uint32_t(1470 + (scenario == LateSeat ? cfg::fastSeatMs : cfg::seatMs)));
   } else if (scenario == AtDeadline) {
-    assert(!report.extended && report.preMs == cfg::preTimeoutMs);
+    assert(pre == cfg::preTimeoutMs);
   } else {
-    assert(!report.extended && report.preMs < cfg::preTimeoutMs);
+    assert(pre < cfg::preTimeoutMs);
   }
   if (scenario == SeatCurrentDip || scenario == SeatSpeedNoise || scenario == SeatNoise ||
-      scenario == SeatMixedNoise) {
-    assert(report.preMs == uint32_t(220 + cfg::fastSeatMs) && report.fastHits);
-    assert(report.fastHits == (scenario == SeatMixedNoise ? 6 : 7));
-  }
-  if (scenario == SeatAngleNoise) assert(!report.fastHits && report.preMs == 320);
-  if (scenario == Slip) assert(report.seatRad - p.stoppedPos > 0.35f);
+      scenario == SeatMixedNoise) assert(pre == uint32_t(220 + cfg::fastSeatMs));
+  if (scenario == SeatAngleNoise) assert(pre == 320);
+  if (scenario == Slip) assert(p.seatAtRamp - p.stoppedPos > 0.35f);
   if (scenario == MovingRamp) assert(p.stoppedPos < cfg::endRad + cfg::endMarginRad);
   if (scenario == Drift) assert(fabsf(p.stoppedPos - (seat - 0.05f)) < 0.001f);
   assert(p.returns == int(fabsf(p.stoppedPos - cfg::endRad) < 0.1f));
-  assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
   poll(8000);
   assert(p.closeCount == 1 && p.starts == 1);
-  printf("PASS seat=%.3f A=%.1f pre=%u ramp=%u hold=%u min=%.2f cycle=%u path=%c%s\n",
-         seat, p.work, report.preMs, report.rampMs, report.holdMs, report.holdMinA,
-         report.cycleMs, report.fastHits ? 'F' : 'N',
-         wrap ? " clock wrap" : "");
+  printf("PASS seat=%.3f A=%.1f pre=%u ramp=%u hold=%u%s\n",
+         seat, p.work, pre, ramp, hold, wrap ? " clock wrap" : "");
 }
 
 void longHoldWithMotion() {
@@ -521,10 +511,10 @@ void longHoldWithMotion() {
   p.part = LOW;
   const cfg::Profile profile{p.work, 600};
   assert(cycle(profile));
-  assert(!motor.error && motor.stopConfirmed && !report.endedBy);
-  assert(report.seatRad - p.pos > 0.35f);
-  assert(report.holdMs == profile.holdMs && p.stopped - p.full == profile.holdMs);
-  printf("PASS moving hold travel=%.3f hold=%u\n", report.seatRad - p.pos, report.holdMs);
+  assert(!motor.error && motor.stopConfirmed);
+  assert(p.seatAtRamp - p.pos > 0.35f);
+  assert(p.stopped - p.full == profile.holdMs && p.holdIq.size() == 60);
+  puts("PASS continuous movement through a 600 ms hold");
 }
 
 // Run an incomplete part, keep its switch pressed, then remove and replace it.
@@ -536,44 +526,30 @@ void recoverable(Scenario scenario, const char *ending, bool high = false, bool 
   if (scenario == HoldToEnd) p.seat = -2.85f;
   if (wrap) { p.now = UINT32_MAX - 1300; loop(); }
   trigger();
-  if (motor.error || !report.endedBy || strcmp(report.endedBy, ending) != 0)
-    printf("%s\n", Serial.text.c_str());
   assert(!motor.error && motor.stopConfirmed && !p.enabled);
-  assert(report.endedBy && strcmp(report.endedBy, ending) == 0);
   assert(p.clamp == LOW && p.closeCount == 1 && p.starts == 1);
-  assert(Serial.text.find("FAULT") == std::string::npos);
-  assert(Serial.text.find("CYCLE_DONE") == std::string::npos);
-  assert(Serial.text.find(std::string("CYCLE_END ") + ending) != std::string::npos);
+  assert(p.released - p.stopped == cfg::stopSettleMs);
   if (strcmp(ending, "ANGLE") == 0) {
     assert(p.stoppedPos <= cfg::endRad + cfg::endToleranceRad);
-    if (scenario != NearEnd) assert(p.stoppedPos == cfg::endRad);
+    if (scenario == HoldOvershoot) assert(p.stoppedPos == -3.022f);
+    else if (scenario != NearEnd) assert(p.stoppedPos == cfg::endRad);
     assert(p.returns == 1 && fabsf(p.pos - cfg::startRad) <= 0.05f);
-  }
-  if (strcmp(ending, "PRE_TIME") == 0) {
-    const bool expectGrace = scenario == LostLateSeat || scenario == TooFewHits ||
-                             scenario == MovingUnderLoad;
-    assert(report.extended == expectGrace);
-    assert(report.preMs == uint32_t(cfg::preTimeoutMs + (expectGrace ? cfg::seatGraceMs : 0)));
-    assert(p.stopped - p.started == report.preMs);
-    assert(!report.fastHits && report.seatBest < cfg::seatRequired);
-    assert(Serial.text.find(" pre_n=") != std::string::npos);
-    if (scenario == WeakSeat || scenario == Braking || scenario == SpinOnly)
-      assert(!report.loadedSamples && report.slowSamples > 0);
-    if (scenario == MovingUnderLoad)
-      assert(report.loadedSamples > 100 && report.slowSamples > 100);
-  }
-  if (scenario == EndDuringGrace) assert(report.extended && report.preMs == 1520);
-  assert(p.stopped - p.started == report.preMs + report.rampMs + report.holdMs);
-  if (scenario == HoldToEnd) {
-    assert(report.holdMs > 0 && report.holdMs < cfg::holdMs);
-  } else if (scenario == RampToEnd) {
-    assert(!p.ramp.empty() && p.ramp.back() < p.work);
-    assert(report.rampMs < cfg::rampMs && report.holdMs == 0);
   } else {
-    assert(p.ramp.empty() && report.holdMs == 0);
+    const bool grace = scenario == LostLateSeat || scenario == TooFewHits ||
+                       scenario == MovingUnderLoad;
+    assert(p.stopped - p.started == uint32_t(cfg::preTimeoutMs + (grace ? cfg::seatGraceMs : 0)));
   }
-  printf("PASS %s pos=%.3f pre=%u ramp=%u hold=%u then next cap\n",
-         ending, p.stoppedPos, report.preMs, report.rampMs, report.holdMs);
+  if (scenario == EndDuringGrace) assert(p.stopped - p.started == 1520);
+  if (scenario == HoldToEnd || scenario == HoldOvershoot) {
+    assert(p.atFull && p.stopped - p.full < cfg::holdMs);
+    if (scenario == HoldOvershoot) assert(p.stopped - p.full == 380);
+  } else if (scenario == RampToEnd) {
+    assert(!p.ramp.empty() && p.ramp.back() < p.work && !p.atFull);
+    assert(p.stopped - p.rampStart < cfg::rampMs);
+  } else {
+    assert(p.ramp.empty() && !p.atFull);
+  }
+  printf("PASS %s pos=%.3f then next cap\n", ending, p.stoppedPos);
   poll(5000);
   assert(p.closeCount == 1 && inLock);
   p.part = HIGH; poll(200);
@@ -584,32 +560,30 @@ void recoverable(Scenario scenario, const char *ending, bool high = false, bool 
   p.seat = -1.3f;
   trigger();
   assert(p.closeCount == 2 && p.starts == 2 && p.zeroCount == 1);
-  assert(!motor.error && !report.endedBy && motor.stopConfirmed && !p.enabled);
-  assert(p.clamp == LOW && report.holdMs == cfg::holdMs);
-  assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
+  assert(!motor.error && motor.stopConfirmed && !p.enabled);
+  assert(p.clamp == LOW && p.atFull && p.stopped - p.full == cfg::holdMs);
 }
 
-void faultThenNext(Scenario scenario, const char *why, bool home = false) {
+void faultThenNext(Scenario scenario, CyberGear::Error why, bool home = false) {
   boot(scenario);
   if (scenario == ReturnPermitLost) p.seat = -2.95f;
   if (!home) trigger();
-  if (!motor.error || strcmp(why, motor.error) != 0) printf("%s\n", Serial.text.c_str());
-  assert(motor.error && strcmp(why, motor.error) == 0);
-  assert(p.clamp == LOW && Serial.text.find("CYCLE_DONE") == std::string::npos);
+  assert(motor.error == why);
+  assert(p.clamp == LOW);
   if (home || scenario == StartStuck) assert(!p.closeCount && !p.starts);
   assert(inLock && homeComplete == !home);
   if (home) assert(!p.zeroCount);
   const uint32_t confirmMs = (cfg::limitConfirmSamples - 1u) * cfg::sampleMs;
   if (scenario == SustainedSpike || scenario == SustainedSpeed)
-    assert(report.preMs == 10 + confirmMs);
-  if (scenario == LargeSpike) assert(report.preMs == 10);
-  if (scenario == DriveOvercurrent) assert(report.preMs == 0);
-  if (scenario == SpeedFault) assert(report.preMs == 10);
-  if (scenario == LateCurrent) assert(report.preMs == 110 + confirmMs);
-  if (scenario == RampExcess) assert(report.rampMs == 50 + confirmMs && p.ramp.size() == 4);
-  if (scenario == FinalRampExcess) assert(report.rampMs == cfg::rampMs + confirmMs && !p.atFull);
-  if (scenario == HoldExcess) assert(report.holdMs == 60 + confirmMs);
-  if (scenario == HoldOvercurrent) assert(report.holdMs == 110);
+    assert(p.stopped - p.started == 10 + confirmMs);
+  if (scenario == LargeSpike) assert(p.stopped - p.started == 10);
+  if (scenario == DriveOvercurrent) assert(p.stopped - p.started == 10);
+  if (scenario == SpeedFault) assert(p.stopped - p.started == 10);
+  if (scenario == LateCurrent) assert(p.stopped - p.started == 110 + confirmMs);
+  if (scenario == RampExcess) assert(p.stopped - p.rampStart == 50 + confirmMs && p.ramp.size() == 4);
+  if (scenario == FinalRampExcess) assert(p.stopped - p.rampStart == cfg::rampMs + confirmMs && !p.atFull);
+  if (scenario == HoldExcess) assert(p.stopped - p.full == 60 + confirmMs);
+  if (scenario == HoldOvercurrent) assert(p.stopped - p.full == 110);
   const int closes = p.closeCount;
   const int starts = p.starts;
   const int enables = p.enables;
@@ -635,18 +609,16 @@ void faultThenNext(Scenario scenario, const char *why, bool home = false) {
   poll(30);
   assert(!motor.error && !inLock && motor.stopConfirmed && !p.enabled);
   assert(p.enables == enables && p.closeCount == closes && p.clamp == LOW);
-  assert(Serial.text.find("READY after fault") != std::string::npos);
   p.seat = -1.3f;
   p.part = LOW; poll(240);
   assert(p.enables == enables);
   poll(60);
   assert(!motor.error && p.zeroCount == 1 && homeComplete);
   assert(p.closeCount == closes + 1 && p.starts == starts + 1);
-  assert(report.holdMs == cfg::holdMs && motor.stopConfirmed && !p.enabled && p.clamp == LOW);
-  assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
+  assert(p.stopped - p.full == cfg::holdMs && motor.stopConfirmed && !p.enabled && p.clamp == LOW);
   poll(2000);
   assert(p.closeCount == closes + 1);
-  printf("PASS stopped on %s, fresh trigger completed\n", why);
+  printf("PASS fault case=%d, fresh trigger completed\n", int(scenario));
 }
 
 void blockedRecovery(Scenario blocking) {
@@ -687,8 +659,8 @@ void consecutiveFaults() {
   p.range = LOW;
   p.work = cfg::high.workA;
   trigger();
-  assert(!motor.error && p.closeCount == 3 && p.zeroCount == 1 && report.workA == p.work);
-  assert(report.holdMs == cfg::holdMs && motor.stopConfirmed);
+  assert(!motor.error && p.closeCount == 3 && p.zeroCount == 1 && p.atFull && p.ramp.back() == p.work);
+  assert(p.stopped - p.full == cfg::holdMs && motor.stopConfirmed);
   puts("PASS two faults, timer wrap and new range on third part");
 }
 
@@ -700,7 +672,7 @@ void guardedHomeRecovery() {
   poll(1000);
   assert(!motor.error && !p.enabled && p.enables == 1);
   p.part = LOW; poll(300);
-  assert(motor.error && strcmp(motor.error, "PERMIT_LOST") == 0);
+  assert(motor.error == CyberGear::PermitLost);
   assert(!homeComplete && !p.enabled && !p.zeroCount && !p.closeCount);
   p.test = Normal; p.permit = LOW; p.part = HIGH;
   poll(600); p.part = LOW; poll(300);
@@ -768,7 +740,6 @@ void startupTuning() {
     assert(!motor.error && p.zeroCount == 1 && p.gainWrites == 0 &&
            p.gains[0] == 1.0f && p.gains[1] == 0.15f && p.gains[2] == 0.1f);
     for (int n : p.gainReads) assert(!n);
-    assert(Serial.text.find("PID OFF") != std::string::npos);
     puts("PASS debugger settings untouched with startup tuning disabled");
     return;
   }
@@ -778,8 +749,6 @@ void startupTuning() {
     const int changes = int(mask & 1) + int((mask >> 1) & 1) + int(mask >> 2);
     assert(!motor.error && homeComplete && p.zeroCount == 1 && p.enables == 1);
     assert(p.gainWrites == changes && p.stops == 1 + (changes != 0));
-    assert(Serial.text.find("PID OK writes=" + std::to_string(changes)) != std::string::npos);
-    assert(Serial.text.find("READY PHOTO-7") != std::string::npos);
     if (changes) assert(fabsf(p.homeOrigin + 0.46f) < 0.0001f);
     for (unsigned row = 0; row < 3; ++row)
       assert(p.gainReads[row] == 3 + (changes ? 3 : 0) + ((mask >> row) & 1 ? 3 : 0));
@@ -787,8 +756,7 @@ void startupTuning() {
     p.part = HIGH; poll(550);
     trigger();
     assert(!motor.error && p.starts == 2 && p.gainWrites == changes);
-    assert(p.zeroCount == 1 && report.holdMs == 300 && report.rampMs == 150);
-    if (mask == 7) printf("%s\n", Serial.text.substr(0, Serial.text.find("CYCLE_DONE")).c_str());
+    assert(p.zeroCount == 1 && p.stopped - p.full == 400 && p.full - p.rampStart == 150);
     printf("PASS boot mask=%u writes=%d, two cycles without reconfiguring\n", mask, changes);
   }
 
@@ -796,21 +764,19 @@ void startupTuning() {
   assert(homeComplete && !motor.error && p.gainWrites == 3 && !p.closeCount);
   puts("PASS one noisy speed reading resets idle confirmation without blocking boot");
 
-  struct Failure { Scenario problem; const char *reason; int writes; };
+  struct Failure { Scenario problem; CyberGear::Error reason; int writes; };
   const Failure failures[] = {
-    {PidMissing, "CAN_TIMEOUT", 0}, {PidReserved, "CAN_TIMEOUT", 0},
-    {PidUnstable, "PID_UNSTABLE", 0}, {PidInvalid, "BAD_FLOAT", 0},
-    {PidRange, "PID_RANGE", 0}, {PidStopLost, "STOP_UNCONFIRMED", 0},
-    {PidMoving, "PID_MOVING", 0}, {PidWriteLost, "CAN_TIMEOUT", 2},
-    {PidWriteFault, "MOTOR_STATUS", 1}, {PidWriteActive, "NOT_RESET", 1},
-    {PidWrongKi, "PID_READBACK", 2}, {PidChanged, "PID_READBACK", 3},
-    {PidLostPosition, "CAN_TIMEOUT", 3}
+    {PidMissing, CyberGear::CanTimeout, 0}, {PidReserved, CyberGear::CanTimeout, 0},
+    {PidUnstable, CyberGear::PidUnstable, 0}, {PidInvalid, CyberGear::BadFloat, 0},
+    {PidRange, CyberGear::PidRange, 0}, {PidStopLost, CyberGear::StopUnconfirmed, 0},
+    {PidMoving, CyberGear::PidMoving, 0}, {PidWriteLost, CyberGear::CanTimeout, 2},
+    {PidWriteFault, CyberGear::MotorStatus, 1}, {PidWriteActive, CyberGear::NotReset, 1},
+    {PidWrongKi, CyberGear::PidReadback, 2}, {PidChanged, CyberGear::PidReadback, 3},
+    {PidLostPosition, CyberGear::CanTimeout, 3}
   };
   for (const Failure &f : failures) {
     powerUp(f.problem, LOW, LOW, false, 0, 7);
-    assert(motor.error && !strcmp(motor.error, f.reason) && p.gainWrites == f.writes);
-    assert(Serial.text.find("FAULT PID ") != std::string::npos);
-    assert(Serial.text.find("PID OK") == std::string::npos);
+    assert(motor.error == f.reason && p.gainWrites == f.writes);
     assert(!homeComplete && !p.zeroCount && !p.enables && !p.closeCount);
     p.test = Normal;
     poll(800);  // never restart on an occupied switch
@@ -819,232 +785,23 @@ void startupTuning() {
     assert(!motor.error && !homeComplete && !p.enables);
     p.part = LOW; poll(300);
     assert(!motor.error && homeComplete && p.zeroCount == 1 && p.starts == 1);
-    assert(p.closeCount == 1 && report.holdMs == cfg::holdMs);
+    assert(p.closeCount == 1 && p.stopped - p.full == cfg::holdMs);
     if (f.problem == PidWriteLost) assert(p.gainWrites == 3);
-    printf("PASS boot %s after %d writes, fresh trigger verified all settings\n",
-           f.reason, f.writes);
+    printf("PASS boot case=%d after %d writes, fresh trigger verified all settings\n",
+           int(f.problem), f.writes);
   }
-}
-
-struct LogSample {
-  char stage, flag;
-  int ms, pos, vel, iq, limit;
-  bool operator==(const LogSample &r) const {
-    return stage == r.stage && flag == r.flag && ms == r.ms && pos == r.pos &&
-           vel == r.vel && iq == r.iq && limit == r.limit;
-  }
-};
-
-// Read the same ASCII table seen on the user's laptop, not private buffer data.
-std::vector<LogSample> readTable(const std::string &text) {
-  std::istringstream input(text);
-  std::vector<LogSample> rows;
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line.empty() || (line[0]!='P' && line[0]!='R' && line[0]!='H') ||
-        line.substr(0,3)=="P/R" || line.substr(0,3)=="P n") continue;
-    if (line.size() < 3 || (line[1]!=' ' && !isdigit(line[1]))) continue;
-    std::istringstream fields(line);
-    LogSample row{};
-    double pos, vel, iq, limit;
-    for (;;) {
-      assert(fields >> row.stage >> row.ms >> pos >> vel >> iq >> limit >> row.flag);
-      row.pos = int(lround(pos * 1000));
-      row.vel = int(lround(vel * 1000));
-      row.iq = int(lround(iq * 100));
-      row.limit = int(lround(limit * 100));
-      rows.push_back(row);
-      char divider;
-      if (!(fields >> divider)) break;
-      assert(divider == '|');
-    }
-  }
-  return rows;
-}
-
-size_t photoRows(const std::string &text, char stage) {
-  const auto rows = readTable(text);
-  return std::count_if(rows.begin(), rows.end(), [stage](const LogSample &row) {
-    return row.stage == stage;
-  });
-}
-
-std::string replay(char key) {
-  const uint32_t before = p.canFrames;
-  const int enables = p.enables, closes = p.closeCount;
-  Serial.text.clear();
-  Serial.input = std::string(1, key) + "\r\n";
-  poll(5);
-  assert(p.canFrames == before && p.enables == enables && p.closeCount == closes);
-  assert(!p.enabled && !p.clamp);
-  size_t column = 0;
-  for (char c : Serial.text) {
-    if (c == '\n') column = 0;
-    else assert(++column <= 114); // extra digits for extreme out-of-range readings
-  }
-  return Serial.text;
-}
-
-void photoPages() {
-  boot(LostHold);
-  trigger();
-  const auto summary = Serial.text.substr(Serial.text.find("=== #1 TIMED"));
-  assert(summary == replay('0'));
-  assert(summary.find("H avg -4.42  >=90% 12/30") != std::string::npos);
-  assert(summary.find("H Iq -5.20/-3.90") != std::string::npos);
-  assert(summary.find("seat F8/8") != std::string::npos);
-  assert(summary.find("cycle_ms=1188 first_hit_ms=220") != std::string::npos);
-  assert(photoRows(summary, 'P') == 29 && photoRows(summary, 'R') == 15 &&
-         photoRows(summary, 'H') == 30);
-  assert(summary.find("R  10 -1.000  0.000 -1.50 1.50") != std::string::npos);
-  assert(summary.find("R 150 -1.000  0.000 -4.95 4.95") != std::string::npos);
-  const auto page1 = replay('1'), page2 = replay('2');
-  assert(page1 + page2 == summary);
-  assert(page1.find("samples=1-72/74") != std::string::npos);
-  assert(page2.find("samples=73-74/74") != std::string::npos);
-  assert(readTable(replay('N')) == readTable(summary));
-  assert(readTable(replay('w')) == readTable(summary));
-  assert(replay('x').empty());
-  assert(replay('3').find("No such page") != std::string::npos);
-  puts("PASS full 74-sample automatic trace, page boundaries, narrow replay and read-only commands");
-
-  p.part = HIGH; poll(500); p.test = SustainedSpike;
-  trigger(); poll(1);
-  const auto fault = Serial.text.substr(Serial.text.find("=== #2 PRE CURRENT_HIGH"));
-  assert(photoRows(fault, 'P') == 3 && !photoRows(fault, 'H'));
-  assert(fault.find("-4.05 1.50 C") != std::string::npos);
-  assert(fault.find("-4.05 1.50 !") != std::string::npos);
-  p.part = HIGH; p.test = Normal; poll(800);
-  assert(!motor.error && replay('0') == fault);
-  assert(readTable(replay('1')).size() == 3);
-  puts("PASS final fault reading survives recovery; no mixed cycles");
-
-  boot(CanDown); trigger(); poll(1);
-  assert(Serial.text.find("PRE CAN_TIMEOUT") != std::string::npos);
-  assert(!photoRows(replay('1'), 'P'));
-  boot(MissingStop); trigger(); poll(700);
-  assert(Serial.text.find("=== #") == std::string::npos);
-  p.test = Normal; poll(400);
-  assert(Serial.text.find("=== #1 STOP STOP_UNCONFIRMED") != std::string::npos);
-  puts("PASS no fabricated rows on CAN error and no photo dump before STOP");
-
-  boot(LostLateSeat); trigger();
-  const auto extended = readTable(replay('0'));
-  assert(extended.size() == 160 && extended.front().ms == 10 && extended.back().ms == 1600);
-  for (size_t i=0; i<extended.size(); ++i) assert(extended[i].ms == int(i+1)*10);
-  boot(LongDrift, true); p.part = LOW;
-  const cfg::Profile longer{p.work, 600};
-  assert(cycle(longer));
-  inLock = true; offTimer = millis();
-  photo.finish(phase, nullptr); photo.service(report);
-  const auto full = replay('0');
-  assert(photoRows(full, 'H') == 60 && full.find("INCOMPLETE") == std::string::npos);
-  assert(full.find("H 600") != std::string::npos && full.find("60/60") != std::string::npos);
-  assert(full.find("dRad -0.440") != std::string::npos);
-  puts("PASS all 160 PRE samples and all 60 samples of a longer HOLD");
-}
-
-void checkTrace(int np, int nr, int nh, bool wideValues = false) {
-  boot(Normal);
-  photo.begin();
-  photo.beforeClamp(-0.103f);
-  report.workA = cfg::high.workA;
-  std::vector<LogSample> expected;
-  for (int i=0; i<np+nr+nh; ++i) {
-    const bool pre = i < np, ramp = !pre && i < np + nr;
-    const int j = pre ? i : ramp ? i - np : i - np - nr;
-    LogSample a{};
-    a.stage = pre ? 'P' : ramp ? 'R' : 'H';
-    a.ms = (j + 1) * 10 + ((j % 3) - 1);
-    a.pos = -103 - i*9;
-    a.vel = i%2 ? -4077 : 230;
-    a.iq = (i%2 ? -1 : 1) * (pre ? 197 : 819);
-    a.limit = pre ? 150 : ramp ? 150 + 17*j : 820;
-    a.flag = pre ? "TEVL+CS!"[j%8] : ".C!"[j%3];
-    if (wideValues) {
-      a.ms = (j+1)*((j < 4) ? 10 : 31);
-      a.pos = (i%2) ? -21000 : 19822;
-      a.vel = (i%2) ? -28896 : 30000;
-      a.iq = (i%2) ? 2258 : -2300;
-    }
-    expected.push_back(a);
-    Sample point{a.pos * 0.001f, a.vel * 0.001f, a.iq * 0.01f};
-    photo.add(a.stage, a.ms, point, a.limit * 0.01f, a.flag);
-  }
-  photo.finish(F("PRE"), nh ? nullptr : F("CURRENT_HIGH"));
-  motor.stopConfirmed = true;
-  Serial.text.clear();
-  photo.service(report);
-  auto wide = Serial.text;
-  if (!wideValues) {
-    std::istringstream lines(wide);
-    std::string line;
-    while (std::getline(lines, line)) assert(line.size() <= 102);
-  }
-  assert(wide.find("INCOMPLETE") == std::string::npos);
-  assert(readTable(wide) == expected);
-  assert(wide == replay('0'));
-  std::string pages;
-  for (int i=0; i<np+nr+nh; i+=72) pages += replay(char('1'+i/72));
-  assert(pages == wide);
-  auto narrow = replay('n');
-  assert(readTable(narrow) == expected);
-  pages.clear();
-  for (int i=0; i<np+nr+nh; i+=48) pages += replay(char('1'+i/48));
-  assert(pages == narrow);
-  assert(replay('W') == wide);
-  printf("PASS round-trip all 7 fields, both widths, %d/%d/%d samples\n",np,nr,nh);
-}
-
-void traceBoundaries() {
-  checkTrace(21,15,31); // first photo
-  checkTrace(43,0,0);   // second photo
-  checkTrace(160,18,32);
-  checkTrace(72,0,0);
-  checkTrace(73,0,0);
-  checkTrace(12,11,10,true);
-  boot(Normal);
-  photo.begin(); photo.beforeClamp(-0.150f);
-  for (int i=0; i<400; ++i)
-    photo.add('P', (i+1)*10, Sample{-0.15f,0,-1.5f},1.50f,'+');
-  photo.finish(F("PRE"),nullptr);
-  motor.stopConfirmed = true;
-  photo.service(report);
-  const auto trace = replay('0');
-  const auto rows = readTable(trace);
-  assert(trace.find("INCOMPLETE") != std::string::npos && rows.size()<400);
-  assert(rows.front().ms==10 && rows.back().ms==int(rows.size())*10);
-  puts("PASS oversized custom trace marked incomplete without overwriting start");
-
-  boot(Normal);
-  Serial.writeBursts = 0;
-  trigger();
-  assert(motor.stopConfirmed && !p.enabled && !p.clamp);
-  assert(Serial.text.find("=== #") == std::string::npos);
-  const uint32_t before = p.canFrames;
-  Serial.text.clear();
-  for (int i = 0; i < 40; ++i) {
-    Serial.writeBursts = 1;
-    poll(2);
-  }
-  assert(p.canFrames == before && p.closeCount == 1);
-  const auto slow = Serial.text;
-  Serial.writeBursts = -1;
-  assert(slow == replay('0'));
-  puts("PASS UART backpressure, no extra motion or CAN traffic, exact replay");
 }
 
 void currentCommandChecks() {
-  assert(cfg::low.workA == 5.2f && cfg::high.workA == 8.2f && cfg::maxCommandA == 12.0f);
+  assert(cfg::low.workA == 5.4f && cfg::high.workA == 7.6f && cfg::maxCommandA == 12.0f);
   for (bool high : {false, true}) {
     boot(Normal, high);
     trigger();
-    const float expected = high ? 8.2f : 5.2f;
-    assert(!motor.error && report.workA == expected && p.ramp.back() == expected);
-    assert(report.rampMs == 150 && report.holdMs == 300);
-    const auto rows = readTable(replay('0'));
-    assert(!rows.empty() && rows.back().stage == 'H');
-    assert(rows.back().limit == (high ? 820 : 520));
+    const float expected = high ? 7.6f : 5.4f;
+    assert(!motor.error && p.ramp.back() == expected);
+    assert(p.full - p.rampStart == 150 && p.stopped - p.full == 400);
+    assert(p.holdIq.size() == 40 && p.stopped - p.full == 400);
+    for (float iq : p.holdIq) assert(iq == -expected);
   }
   // Exercise both current command paths above the former cap without changing defaults.
   for (float work : {8.21f, 12.0f}) {
@@ -1052,7 +809,7 @@ void currentCommandChecks() {
     p.work = work;
     p.part = LOW;
     assert(cycle(cfg::Profile{work, cfg::holdMs}));
-    assert(p.ramp.back() == work && report.holdMaxA == work && report.holdMs == 300);
+    assert(p.ramp.back() == work && p.holdIq.back() == -work && p.stopped - p.full == 400);
     assert(!p.enabled && !p.clamp && motor.stopConfirmed);
   }
   puts("PASS accepting custom work limits through 12 A at start, ramp and hold");
@@ -1060,116 +817,110 @@ void currentCommandChecks() {
     boot(Normal);
     const uint32_t beforeMove = p.canFrames;
     assert(!motor.startPosition(cfg::startRad, cfg::startSpeed, bad));
-    assert(!strcmp(motor.error, "MOVE_RANGE") && p.canFrames == beforeMove);
+    assert(motor.error == CyberGear::MoveRange && p.canFrames == beforeMove);
     boot(Normal);
     const uint32_t beforeCurrent = p.canFrames;
     assert(!motor.setCurrent(bad));
-    assert(!strcmp(motor.error, "CURRENT_RANGE") && p.canFrames == beforeCurrent);
+    assert(motor.error == CyberGear::CurrentRange && p.canFrames == beforeCurrent);
   }
   puts("PASS both work limits reach HOLD, out-of-range commands blocked before CAN");
 }
 
 void currentTripChecks() {
   assert(cfg::preSpeed == 4.0f && cfg::finishSpeed == 7.0f);
-  assert(cfg::preA == 1.5f && cfg::preCurrentTripA == 4.0f);
+  assert(cfg::preA == 2.0f && cfg::preCurrentTripA == 4.0f);
   boot(Normal);
-  sample = Sample{-0.17f, 0, 0};
   Sampler trace;
+  trace.begin();
+  trace.sample = Sample{-0.17f, 0, 0};
   // The earlier 42/52/62 ms trip and the two PHOTO-4 excursions.
   for (float iq : {-1.91f, -2.47f, -1.99f, -1.97f, -2.04f, -1.85f}) {
-    sample.iq = iq;
+    trace.sample.iq = iq;
     assert(trace.checkMotion(cfg::preA, true) && !trace.highCurrent);
   }
   puts("PASS prior photo readings stay below the new pre-tightening trip");
 
-  // Example raw reading that rounds to the PHOTO-5 display of -3.00 A.
-  photo.begin();
-  sample = Sample{-0.803f, -1.901f, -3.001f};
-  assert(trace.recordMotion('P', 242, cfg::preA));
-  sample = Sample{-0.817f, -0.631f, -3.35f};
-  assert(trace.recordMotion('P', 252, cfg::preA));
-  sample = Sample{-0.818f, 0.123f, -3.17f};
-  assert(trace.recordMotion('P', 263, cfg::preA));
-  assert(!motor.error && !trace.highCurrent);
-  photo.finish(F("PRE"), motor.error);
-  Serial.text.clear();
-  photo.service(report);
-  const auto rows = readTable(Serial.text);
-  assert(rows.size() == 3 && rows[0].iq == -300 && rows[0].flag == 'V');
-  assert(rows[1].flag == 'V' && rows[2].flag == '+');
-  for (const auto &row : rows) assert(row.limit == 150);
-  puts("PASS PHOTO-5 PRE 3.00/3.35/3.17 A readings no longer trip at 1.50 A command");
+  // These former PRE fault readings remain below the current trip setting.
+  for (float iq : {-3.001f, -3.35f, -3.17f}) {
+    trace.sample.iq = iq;
+    assert(trace.checkMotion(cfg::preA, true) && !trace.highCurrent);
+  }
+  puts("PASS PRE 3.00/3.35/3.17 A readings at 2.00 A command");
 
   struct Limits { bool pre; float set, threshold, immediate; };
   for (const auto &a : {Limits{true, cfg::preA, 4.0f, 4.5f},
-                        Limits{false, cfg::preA, 3.0f, 3.5f}, // first RAMP sample
+                        Limits{false, cfg::preA, 4.0f, 4.5f}, // first RAMP sample
                         Limits{false, 2.75f, 5.5f, 6.0f},
-                        Limits{false, cfg::low.workA, 10.4f, 10.9f},
-                        Limits{false, cfg::high.workA, 16.4f, 16.9f},
+                        Limits{false, cfg::low.workA, 10.8f, 11.3f},
+                        Limits{false, cfg::high.workA, 15.2f, 15.7f},
                         Limits{false, 11.25f, 22.5f, 23.0f},
                         Limits{false, 12.0f, 22.5f, 23.0f}}) {
     boot(Normal);
     Sampler poller;
+    poller.begin();
     const bool pre = a.pre;
-    sample = Sample{-0.25f, 0, -(a.threshold + 0.01f)};
+    poller.sample = Sample{-0.25f, 0, -(a.threshold + 0.01f)};
     assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 1);
     assert(poller.checkMotion(a.set, pre) && poller.highCurrent == 2);
-    sample.iq = -a.threshold;
+    poller.sample.iq = -a.threshold;
     assert(poller.checkMotion(a.set, pre) && !poller.highCurrent);
-    sample.iq = a.immediate - 0.01f;
+    poller.sample.iq = a.immediate - 0.01f;
     assert(poller.checkMotion(a.set, pre) && poller.checkMotion(a.set, pre));
-    assert(!poller.checkMotion(a.set, pre) && !strcmp(motor.error, "CURRENT_HIGH"));
+    assert(!poller.checkMotion(a.set, pre) && motor.error == CyberGear::CurrentHigh);
 
     boot(Normal);
     Sampler spike;
-    sample = Sample{-0.25f, 0, -a.immediate};
-    assert(!spike.checkMotion(a.set, pre) && !strcmp(motor.error, "CURRENT_HIGH"));
+    spike.begin();
+    spike.sample = Sample{-0.25f, 0, -a.immediate};
+    assert(!spike.checkMotion(a.set, pre) && motor.error == CyberGear::CurrentHigh);
     printf("PASS %s current set=%.2f threshold=%.2f immediate=%.2f\n",
            pre ? "PRE" : "RAMP/HOLD", a.set, a.threshold, a.immediate);
   }
 }
 
 void fastSeatChecks() {
-  // Same idealized stops as PHOTO-1, at 4 rad/s with fast confirmation.
-  struct Benchmark { float stop; uint32_t oldPre, newPre; };
-  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 330}}) {
+  SeatWindow threshold;
+  Sample sample{-1.0f, 0, -1.59f};
+  assert(!threshold.update(sample, cfg::ignoreStartMs, true) && !threshold.count);
+  sample.iq = -1.60f;
+  assert(!threshold.update(sample, cfg::ignoreStartMs + cfg::sampleMs, true));
+  assert(threshold.count == 1 && threshold.recent == 1);
+  puts("PASS seating threshold at 1.60 A for 2.00 A pre-tightening");
+
+  for (const float stop : {-0.191f, -1.155f}) {
     boot(Normal);
-    p.seat = b.stop;
+    p.seat = stop;
     trigger();
-    assert(!motor.error && !report.endedBy && report.fastHits == 8);
-    assert(report.preMs == b.newPre && report.preMs < b.oldPre);
-    assert(report.rampMs == 150 && report.holdMs == 300);
-    assert(report.cycleMs == 898 + b.newPre);
-    printf("PASS simulated contact %.3f pre=%u->%u cycle=%u ms\n",
-           b.stop, b.oldPre, b.newPre, report.cycleMs);
+    assert(!motor.error && p.atFull);
+    const uint32_t expected = stop > -1.0f ? 120 : 330;
+    assert(p.rampStart - p.started == expected);
+    assert(p.full - p.rampStart == 150 && p.stopped - p.full == 400);
+    printf("PASS simulated contact %.3f pre=%u ms\n", stop, expected);
   }
 
   // Feed one window directly so these edge cases don't rely on plant timing.
   // Each case changes only the readings named in the test.
   for (int test = 0; test < 9; ++test) {
     SeatWindow w;
-    report = Report{};
-    sample = Sample{-1.0f, 0, -1.5f};
+    sample = Sample{-1.0f, 0, -cfg::preA};
     for (uint16_t t = 10; t < 50; t += 10) {
-      report.preMs = t;
-      assert(!w.update(true));
+      assert(!w.update(sample, t, true));
     }
-    assert(!w.count && !report.firstHitMs);
+    assert(!w.count);
     for (int i = 0; i < 8; ++i) {
-      report.preMs = 50 + 10 * i;
-      sample = Sample{-1.0f, 0, -1.5f};
+      uint32_t ms = 50 + 10 * i;
+      sample = Sample{-1.0f, 0, -cfg::preA};
       if (test == 0 && (i == 1 || i == 5)) sample.iq = -1.05f;
       if (test == 1 && i == 3) sample.iq = -0.3f;        // lost contact
       if (test == 2 && i == 3) sample.vel = -0.40f;      // still moving
       if (test == 3 && i == 3) sample.pos -= 0.011f;     // excessive span
       if (test == 4 && i == 7) sample.iq = -1.10f;       // latest not qualified
-      if (test == 5 && i == 7) report.preMs = 119;       // only 69 ms
-      if (test == 6 && i == 3) sample.iq = 1.5f;         // reversed current
+      if (test == 5 && i == 7) ms = 119;       // only 69 ms
+      if (test == 6 && i == 3) sample.iq = cfg::preA;    // reversed current
       if (test == 7 && i == 7) sample.pos = -2.95f;      // end margin
-      const bool valid = w.update(!(test == 8 && i == 7)); // pending overcurrent
+      const bool valid = w.update(sample, ms, !(test == 8 && i == 7)); // pending overcurrent
       assert(valid == (test == 0 && i == 7));
     }
-    assert(report.fastHits == (test == 0 ? 6 : 0));
     printf("PASS fast-seat boundary case %d\n", test);
   }
 }
@@ -1178,8 +929,6 @@ int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   startupTuning();
   legacyStartup();
-  photoPages();
-  traceBoundaries();
   currentCommandChecks();
   currentTripChecks();
   fastSeatChecks();
@@ -1225,11 +974,11 @@ int main() {
   assert(p.closeCount == 1);
   p.part = HIGH; poll(500); p.range = LOW; p.work = cfg::high.workA;
   trigger();
-  assert(!motor.error && p.closeCount == 2 && report.workA == cfg::high.workA);
+  assert(!motor.error && p.closeCount == 2 && p.atFull && p.ramp.back() == cfg::high.workA);
   puts("PASS debounce, lockout, rearm and range change");
 
-  faultThenNext(HomeNoCan, "CAN_TIMEOUT", true);
-  faultThenNext(StartStuck, "START_TIMEOUT");
+  faultThenNext(HomeNoCan, CyberGear::CanTimeout, true);
+  faultThenNext(StartStuck, CyberGear::StartTimeout);
   recoverable(NoCap, "ANGLE");
   recoverable(NearEnd, "ANGLE");
   recoverable(NearEndMoving, "ANGLE");
@@ -1242,42 +991,43 @@ int main() {
   recoverable(EndDuringGrace, "ANGLE");
   recoverable(RampToEnd, "ANGLE", true);
   recoverable(HoldToEnd, "ANGLE", true);
-  faultThenNext(CanDown, "CAN_TIMEOUT");
-  faultThenNext(WrongIndex, "CAN_TIMEOUT");
-  faultThenNext(WrongMotor, "CAN_TIMEOUT");
-  faultThenNext(ShortFrame, "CAN_TIMEOUT");
-  faultThenNext(InvalidCurrent, "BAD_FLOAT");
-  faultThenNext(MotorFault, "MOTOR_STATUS");
-  faultThenNext(DriveOvercurrent, "MOTOR_STATUS");
-  faultThenNext(BadLimit, "READBACK");
-  faultThenNext(DropPermit, "PERMIT_LOST");
-  faultThenNext(DropPart, "PART_CHANGED");
-  faultThenNext(MissingStop, "STOP_UNCONFIRMED");
-  faultThenNext(TxError, "CAN_TX");
-  faultThenNext(HighCurrent, "CURRENT_HIGH");
-  faultThenNext(SustainedSpike, "CURRENT_HIGH");
-  faultThenNext(LargeSpike, "CURRENT_HIGH");
-  faultThenNext(LateCurrent, "CURRENT_HIGH");
-  faultThenNext(SustainedSpeed, "PRE_SPEED");
-  faultThenNext(RampExcess, "CURRENT_HIGH");
-  faultThenNext(FinalRampExcess, "CURRENT_HIGH");
-  faultThenNext(HoldExcess, "CURRENT_HIGH");
-  faultThenNext(RampOvercurrent, "CURRENT_HIGH");
-  faultThenNext(ReturnPermitLost, "PERMIT_LOST");
-  faultThenNext(HoldOvercurrent, "CURRENT_HIGH");
-  faultThenNext(CanDuringHold, "CAN_TIMEOUT");
-  faultThenNext(SpeedFault, "PRE_SPEED");
-  faultThenNext(ResetInCycle, "NOT_RUNNING");
-  faultThenNext(FaultPacket, "MOTOR_FAULT");
-  faultThenNext(CanDuringRamp, "CAN_TIMEOUT");
-  faultThenNext(PermitDuringRamp, "PERMIT_LOST");
-  faultThenNext(EndStopLost, "STOP_UNCONFIRMED");
-  faultThenNext(SampleGap, "CAN_TIMEOUT");
-  faultThenNext(GapBetweenSamples, "SAMPLE_GAP");
-  faultThenNext(FeedbackRange, "SAMPLE_RANGE");
-  faultThenNext(RxFailure, "CAN_RX");
-  faultThenNext(ReverseTravel, "REVERSE");
-  faultThenNext(BusOff, "CAN_BUS");
+  recoverable(HoldOvershoot, "ANGLE", true);
+  faultThenNext(CanDown, CyberGear::CanTimeout);
+  faultThenNext(WrongIndex, CyberGear::CanTimeout);
+  faultThenNext(WrongMotor, CyberGear::CanTimeout);
+  faultThenNext(ShortFrame, CyberGear::CanTimeout);
+  faultThenNext(InvalidCurrent, CyberGear::BadFloat);
+  faultThenNext(MotorFault, CyberGear::MotorStatus);
+  faultThenNext(DriveOvercurrent, CyberGear::MotorStatus);
+  faultThenNext(BadLimit, CyberGear::Readback);
+  faultThenNext(DropPermit, CyberGear::PermitLost);
+  faultThenNext(DropPart, CyberGear::PartChanged);
+  faultThenNext(MissingStop, CyberGear::StopUnconfirmed);
+  faultThenNext(TxError, CyberGear::CanTx);
+  faultThenNext(HighCurrent, CyberGear::CurrentHigh);
+  faultThenNext(SustainedSpike, CyberGear::CurrentHigh);
+  faultThenNext(LargeSpike, CyberGear::CurrentHigh);
+  faultThenNext(LateCurrent, CyberGear::CurrentHigh);
+  faultThenNext(SustainedSpeed, CyberGear::PreSpeed);
+  faultThenNext(RampExcess, CyberGear::CurrentHigh);
+  faultThenNext(FinalRampExcess, CyberGear::CurrentHigh);
+  faultThenNext(HoldExcess, CyberGear::CurrentHigh);
+  faultThenNext(RampOvercurrent, CyberGear::CurrentHigh);
+  faultThenNext(ReturnPermitLost, CyberGear::PermitLost);
+  faultThenNext(HoldOvercurrent, CyberGear::CurrentHigh);
+  faultThenNext(CanDuringHold, CyberGear::CanTimeout);
+  faultThenNext(SpeedFault, CyberGear::PreSpeed);
+  faultThenNext(ResetInCycle, CyberGear::NotRunning);
+  faultThenNext(FaultPacket, CyberGear::MotorFault);
+  faultThenNext(CanDuringRamp, CyberGear::CanTimeout);
+  faultThenNext(PermitDuringRamp, CyberGear::PermitLost);
+  faultThenNext(EndStopLost, CyberGear::StopUnconfirmed);
+  faultThenNext(SampleGap, CyberGear::CanTimeout);
+  faultThenNext(GapBetweenSamples, CyberGear::SampleGap);
+  faultThenNext(FeedbackRange, CyberGear::SampleRange);
+  faultThenNext(RxFailure, CyberGear::CanRx);
+  faultThenNext(ReverseTravel, CyberGear::Reverse);
+  faultThenNext(BusOff, CyberGear::CanBus);
   for (Scenario block : {StopFault, IdleWarning, IdleNoReply, IdleMoving, IdleLoaded, IdleNaN, BusOffline})
     blockedRecovery(block);
   consecutiveFaults();

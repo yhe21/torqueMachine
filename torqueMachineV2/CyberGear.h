@@ -12,8 +12,15 @@ struct Sample {
 // CyberGear manual 4.1.3-4.1.11. Only one CAN request is outstanding at a time.
 class CyberGear {
  public:
-  const __FlashStringHelper *error = nullptr;
-  uint16_t lastIndex = 0;
+  // One byte latches the first fault until idle recovery succeeds.
+  enum Error : uint8_t {
+    Ok, PermitLost, PartChanged, StopUnconfirmed, CanTimeout, CanTx, CanRx, CanBus,
+    MotorFault, MotorStatus, NotRunning, NotReset, SampleRange, SampleGap,
+    MoveRange, SpeedRange, CurrentRange, TargetRange, BadFloat, Readback,
+    PidRange, PidUnstable, PidReadback, PidMoving, Reverse, CurrentHigh,
+    PreSpeed, StartTimeout
+  };
+  Error error = Ok;
   bool requirePart = true;
   bool stopConfirmed = false;
 
@@ -30,12 +37,11 @@ class CyberGear {
         if (position(positionRad)) return true;
         if (error) return false;  // A reported drive fault is not a late power-up.
       }
-      Serial.println(F("CAN init or position unavailable, retry..."));
       delay(100);
     }
   }
 
-  bool fail(const __FlashStringHelper *reason) {
+  bool fail(Error reason) {
     if (!error) error = reason;
     return false;
   }
@@ -43,8 +49,8 @@ class CyberGear {
   bool permitted() {
     if (error) return false;
     if (homing && !requirePart) return true;
-    if (digitalRead(cfg::permit) != LOW) return fail(F("PERMIT_LOST"));
-    if (requirePart && digitalRead(cfg::part) != LOW) return fail(F("PART_CHANGED"));
+    if (digitalRead(cfg::permit) != LOW) return fail(PermitLost);
+    if (requirePart && digitalRead(cfg::part) != LOW) return fail(PartChanged);
     return true;
   }
 
@@ -61,7 +67,7 @@ class CyberGear {
       }
       delay(1);
     }
-    return fail(F("STOP_UNCONFIRMED"));
+    return fail(StopUnconfirmed);
   }
 
   // Reinitialize a failed CAN controller even if the part is still present.
@@ -78,8 +84,8 @@ class CyberGear {
   bool recoverIdle() {
     homing = false;
     requirePart = false;
-    const __FlashStringHelper *original = error;
-    error = nullptr;
+    const Error original = error;
+    error = Ok;
     Sample idle;
     if (retryStop() && sample(idle) && fabsf(idle.vel) <= cfg::stillSpeed &&
         fabsf(idle.iq) <= cfg::preA && digitalRead(cfg::part) == HIGH &&
@@ -109,29 +115,25 @@ class CyberGear {
     float kp, ki, filter;
     if (!readSetting(CurKp, kp) || !readSetting(CurKi, ki) ||
         !readSetting(CurFiltGain, filter)) return false;
-    uint8_t writes = 0;
-    if (!applySetting(CurKp, kp, cfg::curKp, writes) ||
-        !applySetting(CurKi, ki, cfg::curKi, writes) ||
-        !applySetting(CurFiltGain, filter, cfg::curFiltGain, writes)) return false;
-    if (writes) {
+    bool changed = false;
+    if (!applySetting(CurKp, kp, cfg::curKp, changed) ||
+        !applySetting(CurKi, ki, cfg::curKi, changed) ||
+        !applySetting(CurFiltGain, filter, cfg::curFiltGain, changed)) return false;
+    if (changed) {
       // Detect a reset or a change to an earlier field during the sequence.
       if (!confirmSetting(CurKp, cfg::curKp, kp) || !confirmSetting(CurKi, cfg::curKi, ki) ||
           !confirmSetting(CurFiltGain, cfg::curFiltGain, filter)) return false;
       // The shaft may have settled since the initial probe. A missing reply
       // here must be a fault, even though the power-on probe allows retries.
-      if (!position(homePosition)) return fail(F("CAN_TIMEOUT"));
+      if (!position(homePosition)) return fail(CanTimeout);
     }
-    Serial.print(F("PID OK writes=")); Serial.print(uint16_t(writes));
-    Serial.print(F(" cur_kp=")); Serial.print(kp, 6);
-    Serial.print(F(" cur_ki=")); Serial.print(ki, 6);
-    Serial.print(F(" cur_filt_gain=")); Serial.println(filter, 6);
     return true;
   }
 
   bool sample(Sample &s) {
     if (!position(s.pos) || !readFloat(MechVel, s.vel) || !readFloat(Iqf, s.iq))
       return false;
-    if (fabsf(s.vel) > 30.0f || fabsf(s.iq) > cfg::maxFeedbackA) return fail(F("SAMPLE_RANGE"));
+    if (fabsf(s.vel) > 30.0f || fabsf(s.iq) > cfg::maxFeedbackA) return fail(SampleRange);
     return permitted();
   }
 
@@ -139,7 +141,7 @@ class CyberGear {
   // and position only AFTER enabling. No disabled-state LocRef readback.
   bool startPosition(float target, float speed, float amps) {
     if (!isfinite(target) || !(speed > 0 && speed <= 7.0f) ||
-        !(amps > 0 && amps <= cfg::maxCommandA)) return fail(F("MOVE_RANGE"));
+        !(amps > 0 && amps <= cfg::maxCommandA)) return fail(MoveRange);
     uint8_t readLimit[8] = {uint8_t(LimitCur & 255), uint8_t(LimitCur >> 8)};
     uint8_t mode[8] = {uint8_t(RunMode & 255), uint8_t(RunMode >> 8), 0, 0, 1};
     uint8_t data[8] = {};
@@ -153,17 +155,17 @@ class CyberGear {
   }
 
   bool setSpeed(float value) {
-    if (!(value > 0 && value <= 7.0f)) return fail(F("SPEED_RANGE"));
+    if (!(value > 0 && value <= 7.0f)) return fail(SpeedRange);
     return writeChecked(LimitSpd, value);
   }
 
   bool setCurrent(float value) {
-    if (!(value > 0 && value <= cfg::maxCommandA)) return fail(F("CURRENT_RANGE"));
+    if (!(value > 0 && value <= cfg::maxCommandA)) return fail(CurrentRange);
     return writeChecked(LimitCur, value);
   }
 
   bool setTarget(float value) {
-    if (!isfinite(value) || fabsf(value) > 12.5f) return fail(F("TARGET_RANGE"));
+    if (!isfinite(value) || fabsf(value) > 12.5f) return fail(TargetRange);
     return writeChecked(LocRef, value);
   }
 
@@ -192,8 +194,7 @@ class CyberGear {
   // not gate the next command on a mode/status echo. Keep explicit faults.
   bool legacyCommand(Command cmd, const uint8_t *data) {
     if (!permitted()) return false;
-    lastIndex = (cmd == Read || cmd == Write) ? indexOf(data) : 0;
-    if (bus.sendMsgBuf(commandId(cmd), 1, 0, 8, data) != CAN_OK) return fail(F("CAN_TX"));
+    if (bus.sendMsgBuf(commandId(cmd), 1, 0, 8, data) != CAN_OK) return fail(CanTx);
     delay(3);
     uint8_t rx[8];
     if (bus.checkReceive() == CAN_MSGAVAIL) receive(rx);
@@ -211,7 +212,7 @@ class CyberGear {
     unsigned long id = 0;
     uint8_t len = 0;
     if (bus.readMsgBufID(&id, &len, data) != CAN_OK) {
-      fail(F("CAN_RX"));
+      fail(CanRx);
       return 0;
     }
     if (len != 8 || !bus.isExtendedFrame() || bus.isRemoteRequest()) return 0;
@@ -219,7 +220,7 @@ class CyberGear {
     const uint8_t src = uint8_t(id >> 8), dest = uint8_t(id);
     const bool motorReply = src == cfg::motor && dest == cfg::host;
     if (type == Fault && (motorReply || (src == cfg::host && dest == cfg::motor))) {
-      if (data[0] || data[1] || data[2] || data[3] || data[4]) fail(F("MOTOR_FAULT"));
+      if (data[0] || data[1] || data[2] || data[3] || data[4]) fail(MotorFault);
       return 0;
     }
     if (!motorReply) return 0;
@@ -231,10 +232,10 @@ class CyberGear {
     }
     if (type == Feedback) {
       status = (id >> 22) & 3;
-      if ((id >> 16) & 0x3F) fail(F("MOTOR_STATUS"));
-      if (running && status != 2) fail(F("NOT_RUNNING"));
+      if ((id >> 16) & 0x3F) fail(MotorStatus);
+      if (running && status != 2) fail(NotRunning);
       if (cfg::applyCurrentLoopOnBoot) {
-        if (homing && stopConfirmed && status != 0) fail(F("NOT_RESET"));
+        if (homing && stopConfirmed && status != 0) fail(NotReset);
       }
     }
     return type;
@@ -244,7 +245,6 @@ class CyberGear {
     const bool stopping = cmd == Stop;
     const uint16_t index = (cmd == Read || cmd == Write) ? indexOf(data) : 0;
     const bool probing = homing && !requirePart && cmd == Read && index == MechPos;
-    if (!stopping) lastIndex = index;
     uint8_t rx[8];
     // Discard pre-existing responses, never matching them to a new request.
     for (uint8_t i = 0; i < 4 && bus.checkReceive() == CAN_MSGAVAIL; ++i)
@@ -252,11 +252,11 @@ class CyberGear {
     if (!stopping) {
       if (!permitted()) return false;
       if (bus.checkError() != CAN_OK || bus.checkReceive() == CAN_MSGAVAIL)
-        return probing ? false : fail(F("CAN_BUS"));
+        return probing ? false : fail(CanBus);
     }
     const uint32_t sent = millis();
     if (bus.sendMsgBuf(commandId(cmd), 1, 0, 8, data) != CAN_OK)
-      return (stopping || probing) ? false : fail(F("CAN_TX"));
+      return (stopping || probing) ? false : fail(CanTx);
     if (homing && cmd == Read) delay(3);
     while (uint32_t(millis() - sent) < cfg::replyMs) {
       if (!stopping && !permitted()) return false;
@@ -273,7 +273,7 @@ class CyberGear {
       }
       if (type == Feedback) return true;
     }
-    return (stopping || probing) ? false : fail(F("CAN_TIMEOUT"));
+    return (stopping || probing) ? false : fail(CanTimeout);
   }
 
   bool read(uint16_t index, uint8_t *data) {
@@ -287,13 +287,13 @@ class CyberGear {
     uint8_t data[8];
     if (!read(index, data)) return false;
     memcpy(&value, data + 4, 4);  // Uno and CyberGear both use little-endian float32.
-    return isfinite(value) || fail(F("BAD_FLOAT"));
+    return isfinite(value) || fail(BadFloat);
   }
 
   bool verify(uint16_t index, float expected) {
     float actual;
     if (!readFloat(index, actual)) return false;
-    return fabsf(actual - expected) <= 0.01f || fail(F("READBACK"));
+    return fabsf(actual - expected) <= 0.01f || fail(Readback);
   }
 
   bool writeFloat(uint16_t index, float value) {
@@ -312,42 +312,39 @@ class CyberGear {
   bool readSetting(Index idx, float &value) {
     if (!readFloat(idx, value)) return false;
     if (idx == CurFiltGain ? (value < 0 || value > 1) : (value <= 0 || value > 200))
-      return fail(F("PID_RANGE"));
+      return fail(PidRange);
     for (uint8_t i = 1; i < 3; ++i) {
       float next;
       if (!readFloat(idx, next)) return false;
-      if (!sameSetting(next, value)) return fail(F("PID_UNSTABLE"));
+      if (!sameSetting(next, value)) return fail(PidUnstable);
     }
     return true;
   }
 
   bool confirmSetting(Index idx, float target, float &actual) {
     if (!readSetting(idx, actual)) return false;
-    return sameSetting(actual, target) || fail(F("PID_READBACK"));
+    return sameSetting(actual, target) || fail(PidReadback);
   }
 
-  bool applySetting(Index idx, float actual, float target, uint8_t &writes) {
+  bool applySetting(Index idx, float actual, float target, bool &changed) {
     if (sameSetting(actual, target)) return true;
     // Only require a fresh, fault-free Reset acknowledgement if writing.
-    if (!writes) {
-      lastIndex = 0;
-      if (!stop()) return false;
-    }
+    if (!changed && !stop()) return false;
     // A single noisy speed sample restarts confirmation, not the whole boot.
     const uint32_t start = millis();
     uint8_t still = 0;
     while (still < 3) {
       float speed;
       if (!velocity(speed)) return false;
-      if (fabsf(speed) > 30.0f) return fail(F("SAMPLE_RANGE"));
+      if (fabsf(speed) > 30.0f) return fail(SampleRange);
       if (fabsf(speed) <= cfg::stillSpeed) ++still;
       else still = 0;
-      if (uint32_t(millis() - start) >= cfg::stopSettleMs) return fail(F("PID_MOVING"));
+      if (uint32_t(millis() - start) >= cfg::stopSettleMs) return fail(PidMoving);
     }
     if (!writeFloat(idx, target)) return false;
     delay(3);
     if (!confirmSetting(idx, target, actual)) return false;
-    ++writes;
+    changed = true;
     return true;
   }
 };
