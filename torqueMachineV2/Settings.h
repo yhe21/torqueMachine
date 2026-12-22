@@ -30,12 +30,19 @@ constexpr float preSpeedMargin = 0.5f, immediateSpeedMargin = 1.0f;
 constexpr float finishSpeed = 1.0f;             // rad/s while raising the limit
 constexpr float stillSpeed = 0.18f;             // rad/s
 constexpr float seatFraction = 0.80f;
-constexpr uint16_t ignoreStartMs = 100, seatMs = 100;
+constexpr uint16_t ignoreStartMs = 50, seatMs = 100;
 constexpr uint16_t sampleMs = 10, maxSampleGapMs = 40, replyMs = 8;
 // Count both ends of the 100 ms window (11 samples spaced 10 ms apart).
 constexpr uint8_t seatWindowSamples = 1 + (seatMs + sampleMs - 1) / sampleMs;
 constexpr uint8_t seatRequired = 8;
 constexpr float seatToleranceRad = 0.02f;
+
+// Early confirmation for a steady cap. Otherwise keep the 8/11 decision.
+constexpr uint16_t fastSeatMs = 70;
+constexpr uint8_t fastSeatSamples = 1 + (fastSeatMs + sampleMs - 1) / sampleMs;
+constexpr uint8_t fastSeatRequired = 6;
+constexpr float fastSeatSpanRad = 0.010f;
+constexpr float fastMinLoadA = 0.75f, fastMaxSpeed = 0.36f;
 
 constexpr float homeA = 1.0f, homeSpeed = 1.0f, homeTravelRad = 6.2f;
 constexpr float homeStillSpeed = 0.2f;
@@ -53,6 +60,11 @@ static_assert(endToleranceRad > 0 && endToleranceRad < endMarginRad &&
 static_assert(seatWindowSamples >= 4 && seatWindowSamples <= 32 &&
               seatRequired > seatWindowSamples / 2 && seatRequired <= seatWindowSamples &&
               seatToleranceRad > 0 && seatGraceMs <= seatMs, "Check seating window");
+static_assert(fastSeatMs < seatMs && fastSeatSamples <= seatWindowSamples &&
+              fastSeatRequired > fastSeatSamples / 2 && fastSeatRequired <= fastSeatSamples &&
+              fastSeatSpanRad > 0 && fastSeatSpanRad <= seatToleranceRad &&
+              fastMinLoadA > 0 && fastMinLoadA <= preA * seatFraction &&
+              fastMaxSpeed >= stillSpeed && fastMaxSpeed < preSpeed, "Check fast seating");
 static_assert(preA > 0 && preA < low.workA && low.workA <= high.workA &&
               high.workA <= 6.3f, "Keep the original maximum working current");
 static_assert(limitConfirmSamples > 0 && immediateMarginA > 0 &&

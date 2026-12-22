@@ -92,7 +92,8 @@ struct Sampler {
 struct SeatWindow {
   struct Reading {
     float pos;
-    bool loadedAndSlow;
+    uint16_t ms;
+    bool loadedAndSlow, steady;
   } readings[cfg::seatWindowSamples];
   uint8_t next = 0, count = 0, misses = 0, recent = 0;
   uint32_t since = 0;
@@ -111,6 +112,7 @@ struct SeatWindow {
     if (loaded) ++report.loadedSamples;
     if (slow) ++report.slowSamples;
     const bool hit = loaded && slow;
+    if (hit && !report.firstHitMs) report.firstHitMs = uint16_t(report.preMs);
     if (!hit && !count) return false;
     if (hit) misses = 0;
     else if (++misses > cfg::seatWindowSamples - cfg::seatRequired) {
@@ -118,22 +120,39 @@ struct SeatWindow {
       return false;
     }
     if (!count) since = report.preMs;
-    readings[next] = {sample.pos, hit};
+    const bool steady = -sample.iq >= cfg::fastMinLoadA && fabsf(sample.vel) <= cfg::fastMaxSpeed;
+    readings[next] = {sample.pos, uint16_t(report.preMs), hit, steady};
     next = (next + 1) % cfg::seatWindowSamples;
     if (count < cfg::seatWindowSamples) ++count;
 
     // Re-evaluate past readings against the present angle. An isolated
     // position jump cannot wipe out the other samples or trigger a ramp.
-    uint8_t hits = 0;
+    uint8_t hits = 0, fastHits = 0;
+    float lowest = sample.pos, highest = sample.pos;
+    bool fast = hit && count >= cfg::fastSeatSamples;
     uint8_t index = next;
     for (uint8_t age = 0; age < count; ++age) {
       index = index ? index - 1 : cfg::seatWindowSamples - 1;
       const Reading &r = readings[index];
+      // Even the two non-voting samples must show continued load, low speed
+      // and little movement. A brief pause in free travel must not qualify.
+      if (fast && age < cfg::fastSeatSamples) {
+        if (!r.steady) fast = false;
+        if (r.pos < lowest) lowest = r.pos;
+        if (r.pos > highest) highest = r.pos;
+        if (r.loadedAndSlow) ++fastHits;
+        if (age == cfg::fastSeatSamples - 1 && report.preMs - r.ms < cfg::fastSeatMs)
+          fast = false;
+      }
       if (!r.loadedAndSlow) continue;
       if (age < 4) ++recent;
       if (fabsf(r.pos - sample.pos) <= cfg::seatToleranceRad) ++hits;
     }
     if (hits > report.seatBest) report.seatBest = hits;
+    if (fast && fastHits >= cfg::fastSeatRequired && highest - lowest <= cfg::fastSeatSpanRad) {
+      report.fastHits = fastHits;
+      return true;
+    }
     return hit && count == cfg::seatWindowSamples && hits >= cfg::seatRequired &&
            report.preMs - since >= cfg::seatMs;
   }
@@ -264,6 +283,7 @@ bool finishTighten(const cfg::Profile &profile) {
 }
 
 bool cycle(const cfg::Profile &profile) {
+  const uint32_t cycleStart = millis();
   photo.begin();
   report = Report{};
   report.workA = profile.workA;
@@ -282,6 +302,7 @@ bool cycle(const cfg::Profile &profile) {
     if (!motor.startPosition(cfg::startRad, cfg::returnSpeed, cfg::returnA) ||
         !watchFor(cfg::returnMs) || !motor.stop()) return false;
   }
+  report.cycleMs = elapsed(cycleStart);
   return true;
 }
 
@@ -291,6 +312,10 @@ void printReport() {
   Serial.print(F(" seat_rad=")); Serial.print(report.seatRad, 3);
   Serial.print(F("\n seat_best=")); Serial.print(uint16_t(report.seatBest));
   Serial.print('/'); Serial.print(uint16_t(cfg::seatWindowSamples));
+  if (report.fastHits) {
+    Serial.print(F(" fast=")); Serial.print(uint16_t(report.fastHits));
+    Serial.print('/'); Serial.print(uint16_t(cfg::fastSeatSamples));
+  }
   Serial.print(F(" grace=")); Serial.print(uint16_t(report.extended));
   if (report.eligibleSamples) {
     Serial.print(F("\n pre_n=")); Serial.print(report.eligibleSamples);
@@ -352,7 +377,7 @@ void setup() {
   Serial.begin(115200);
   // The original machine homes automatically on power-up, before loop().
   if (!calibrate(true)) { abortCycle(); return; }
-  Serial.println(F("READY PHOTO-1  115200  pages 0-5"));
+  Serial.println(F("READY PHOTO-2  115200  pages 0-5"));
 }
 
 void loop() {

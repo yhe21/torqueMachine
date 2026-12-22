@@ -5,9 +5,10 @@
 
 struct Report {
   float workA, seatRad, peakA, holdMinA, holdMaxA;
-  uint32_t preMs, rampMs, holdMs;
+  uint32_t preMs, rampMs, holdMs, cycleMs;
+  uint16_t firstHitMs;
   uint16_t eligibleSamples, loadedSamples, slowSamples;
-  uint8_t seatBest;
+  uint8_t seatBest, fastHits;
   bool extended;
   const __FlashStringHelper *endedBy;
 };
@@ -104,9 +105,14 @@ class PhotoLog {
     Serial.print(F("A  page=")); Serial.print(key); Serial.println();
     Serial.print(F("P/R/H ms ")); Serial.print(r.preMs); Serial.print('/');
     Serial.print(r.rampMs); Serial.print('/'); Serial.print(r.holdMs);
-    Serial.print(F("  seat ")); Serial.print(uint16_t(r.seatBest));
-    Serial.print('/'); Serial.print(uint16_t(cfg::seatWindowSamples));
+    Serial.print(r.fastHits ? F("  seat F") : F("  seat N"));
+    Serial.print(uint16_t(r.fastHits ? r.fastHits : r.seatBest));
+    Serial.print('/'); Serial.print(uint16_t(r.fastHits ? cfg::fastSeatSamples : cfg::seatWindowSamples));
     Serial.print(F("  peak ")); number(scaled(r.peakA, 100), 2, 0); Serial.println();
+    if (r.cycleMs) {
+      Serial.print(F("cycle_ms=")); Serial.print(r.cycleMs);
+      Serial.print(F(" first_hit_ms=")); Serial.print(r.firstHitMs); Serial.println();
+    }
     Serial.print(F("start "));
     if (haveStart) number(startPos, 3, 0); else Serial.print('-');
     Serial.print(F("  seat "));

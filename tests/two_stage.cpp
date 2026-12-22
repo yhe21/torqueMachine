@@ -312,7 +312,7 @@ int mcp2515_can::sendMsgBuf(unsigned long id, uint8_t ext, uint8_t rtr, uint8_t 
       if ((p.test == LateSeat || p.test == LostLateSeat || p.test == EndDuringGrace ||
            p.test == LateAngleNoise) &&
           t < 1470) value = -0.3f;
-      if (p.test == AtDeadline && t < 1400) value = -0.3f;
+      if (p.test == AtDeadline && t < uint32_t(cfg::preTimeoutMs - cfg::fastSeatMs)) value = -0.3f;
       if (p.test == LostLateSeat && t > 1500) value = -0.3f;
       if (p.test == TooFewHits && t % 110 < 40) value = -0.5f;
       if (p.test == WeakSeat) value = -1.0f;
@@ -393,7 +393,11 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   assert(!report.endedBy && p.atFull);
   const auto hold = high ? cfg::high.holdMs : cfg::low.holdMs;
   assert(p.ramp.size() > 5 && p.ramp.back() == p.work);
-  assert(p.firstRamp - p.started >= cfg::ignoreStartMs + cfg::seatMs);
+  const uint32_t observation = report.fastHits ? cfg::fastSeatMs : cfg::seatMs;
+  assert(report.firstHitMs >= cfg::ignoreStartMs);
+  assert(report.preMs >= report.firstHitMs + observation);
+  assert(p.firstRamp - p.started >= cfg::ignoreStartMs + observation);
+  assert(report.cycleMs > report.preMs + report.rampMs + report.holdMs);
   assert(fabsf(report.seatRad - seat) < 0.001f);
   const uint32_t frameMs = scenario == SlowCan ? 1 : 0;
   // The pre-timer starts after reading back the target.
@@ -410,19 +414,28 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   if (scenario == HoldNoise || scenario == HoldEndNoise) maximum = p.work * 1.10f + 0.35f;
   assert(report.holdMinA == minimum && report.holdMaxA == maximum);
   if (scenario == StartupSpike || scenario == SeparateSpikes) assert(report.preMs >= 200);
-  if (scenario == SeatNoise) assert(report.preMs == 330);
-  assert(report.seatBest >= cfg::seatRequired);
+  if (report.fastHits) {
+    assert(report.fastHits >= cfg::fastSeatRequired && report.fastHits <= cfg::fastSeatSamples);
+    assert(Serial.text.find("seat F") != std::string::npos);
+  } else {
+    assert(report.seatBest >= cfg::seatRequired);
+    assert(Serial.text.find("seat N") != std::string::npos);
+  }
+  if (scenario == MovingSpike) assert(report.preMs >= 250 + cfg::fastSeatMs);
   if (scenario == LateSeat || scenario == LateAngleNoise) {
-    assert(report.extended && report.preMs == 1570);
+    assert(report.extended && report.preMs == 1470 + observation);
+    assert(bool(report.fastHits) == (scenario == LateSeat));
   } else if (scenario == AtDeadline) {
     assert(!report.extended && report.preMs == cfg::preTimeoutMs);
   } else {
     assert(!report.extended && report.preMs < cfg::preTimeoutMs);
   }
-  if (scenario == SeatCurrentDip || scenario == SeatSpeedNoise || scenario == SeatAngleNoise ||
+  if (scenario == SeatCurrentDip || scenario == SeatSpeedNoise || scenario == SeatNoise ||
       scenario == SeatMixedNoise) {
-    assert(report.preMs >= 320 && report.preMs <= 340 && report.seatBest < cfg::seatWindowSamples);
+    assert(report.preMs == uint32_t(220 + cfg::fastSeatMs) && report.fastHits);
+    assert(report.fastHits == (scenario == SeatMixedNoise ? 6 : 7));
   }
+  if (scenario == SeatAngleNoise) assert(!report.fastHits && report.preMs == 320);
   if (scenario == Slip) assert(report.seatRad - p.stoppedPos > 0.35f);
   if (scenario == MovingRamp) assert(p.stoppedPos < cfg::endRad + cfg::endMarginRad);
   if (scenario == Drift) assert(fabsf(p.stoppedPos - (seat - 0.05f)) < 0.001f);
@@ -430,8 +443,9 @@ void normal(float seat, bool high, Scenario scenario = Normal, bool wrap = false
   assert(Serial.text.find("CYCLE_DONE") != std::string::npos);
   poll(8000);
   assert(p.closeCount == 1 && p.starts == 1);
-  printf("PASS seat=%.2f A=%.1f pre=%u ramp=%u hold=%u min=%.2f%s\n",
+  printf("PASS seat=%.3f A=%.1f pre=%u ramp=%u hold=%u min=%.2f cycle=%u path=%c%s\n",
          seat, p.work, report.preMs, report.rampMs, report.holdMs, report.holdMinA,
+         report.cycleMs, report.fastHits ? 'F' : 'N',
          wrap ? " clock wrap" : "");
 }
 
@@ -474,7 +488,7 @@ void recoverable(Scenario scenario, const char *ending, bool high = false, bool 
     assert(report.extended == expectGrace);
     assert(report.preMs == uint32_t(cfg::preTimeoutMs + (expectGrace ? cfg::seatGraceMs : 0)));
     assert(p.stopped - p.started == report.preMs);
-    assert(report.seatBest < cfg::seatRequired);
+    assert(!report.fastHits && report.seatBest < cfg::seatRequired);
     assert(Serial.text.find(" pre_n=") != std::string::npos);
     if (scenario == WeakSeat || scenario == Braking || scenario == SpinOnly)
       assert(!report.loadedSamples && report.slowSamples > 0);
@@ -709,6 +723,8 @@ void photoPages() {
   assert(summary == replay('0'));
   assert(summary.find("H avg -3.40  >=90% 12/30") != std::string::npos);
   assert(summary.find("H Iq -4.00/-3.00") != std::string::npos);
+  assert(summary.find("seat F8/8") != std::string::npos);
+  assert(summary.find("cycle_ms=1188 first_hit_ms=220") != std::string::npos);
   assert(photoRows(summary, 'P') == 3 && photoRows(summary, 'R') == 4 &&
          photoRows(summary, 'H') == 5);
   assert(photoRows(replay('1'), 'P') == 12);
@@ -717,7 +733,7 @@ void photoPages() {
   assert(rise.find("R   10  -1.000   0.000  -1.50  1.50") != std::string::npos);
   assert(rise.find("R  150  -1.000   0.000  -3.83  3.83") != std::string::npos);
   assert(photoRows(replay('3'), 'H') == 12);
-  assert(photoRows(replay('4'), 'P') == 4);
+  assert(photoRows(replay('4'), 'P') == 3); // 290 ms of pre-tightening
   assert(photoRows(replay('5'), 'H') == 30);
   assert(replay('x').empty());
   puts("PASS photo pages, signed feedback, active limits and read-only replay");
@@ -757,10 +773,57 @@ void photoPages() {
   puts("PASS long pre and hold windows, newest rows and full-cycle statistics");
 }
 
+void fastSeatChecks() {
+  // Compare the same idealized contact positions with PHOTO-1 at unchanged
+  // travel speed. The two photographed runs did not include every CAN sample.
+  struct Benchmark { float stop; uint32_t oldPre, newPre; };
+  for (const auto &b : {Benchmark{-0.191f, 200, 120}, Benchmark{-1.155f, 360, 330}}) {
+    boot(Normal);
+    p.seat = b.stop;
+    trigger();
+    assert(!motor.error && !report.endedBy && report.fastHits == 8);
+    assert(report.preMs == b.newPre && report.preMs < b.oldPre);
+    assert(report.rampMs == 150 && report.holdMs == 300);
+    assert(report.cycleMs == 898 + b.newPre);
+    printf("PASS simulated contact %.3f pre=%u->%u cycle=%u ms\n",
+           b.stop, b.oldPre, b.newPre, report.cycleMs);
+  }
+
+  // Feed one window directly so these edge cases don't rely on plant timing.
+  // Each case changes only the readings named in the test.
+  for (int test = 0; test < 9; ++test) {
+    SeatWindow w;
+    report = Report{};
+    sample = Sample{-1.0f, 0, -1.5f};
+    for (uint16_t t = 10; t < 50; t += 10) {
+      report.preMs = t;
+      assert(!w.update(true));
+    }
+    assert(!w.count && !report.firstHitMs);
+    for (int i = 0; i < 8; ++i) {
+      report.preMs = 50 + 10 * i;
+      sample = Sample{-1.0f, 0, -1.5f};
+      if (test == 0 && (i == 1 || i == 5)) sample.iq = -1.05f;
+      if (test == 1 && i == 3) sample.iq = -0.3f;        // lost contact
+      if (test == 2 && i == 3) sample.vel = -0.40f;      // still moving
+      if (test == 3 && i == 3) sample.pos -= 0.011f;     // excessive span
+      if (test == 4 && i == 7) sample.iq = -1.10f;       // latest not qualified
+      if (test == 5 && i == 7) report.preMs = 119;       // only 69 ms
+      if (test == 6 && i == 3) sample.iq = 1.5f;         // reversed current
+      if (test == 7 && i == 7) sample.pos = -2.95f;      // end margin
+      const bool valid = w.update(!(test == 8 && i == 7)); // pending overcurrent
+      assert(valid == (test == 0 && i == 7));
+    }
+    assert(report.fastHits == (test == 0 ? 6 : 0));
+    printf("PASS fast-seat boundary case %d\n", test);
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   legacyStartup();
   photoPages();
+  fastSeatChecks();
   for (bool high : {false, true}) {
     for (float seat : {-0.15f, -0.75f, -1.75f, -2.8f}) normal(seat, high);
   }
